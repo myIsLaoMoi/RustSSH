@@ -15,6 +15,9 @@ use tokio::{net::TcpListener, time::timeout};
 
 // An ephemeral server bound only to loopback, with no OS accounts or command execution.
 struct Echo {
+    channels: std::collections::HashMap<ChannelId, Channel<server::Msg>>,
+    shell: Option<ChannelId>,
+    allow_sftp: bool,
     flexible_size: bool,
     allowed: Option<russh::keys::PublicKey>,
     attempted: Arc<AtomicBool>,
@@ -50,10 +53,11 @@ impl server::Handler for Echo {
     }
     async fn channel_open_session(
         &mut self,
-        _: Channel<server::Msg>,
+        channel: Channel<server::Msg>,
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
     }
@@ -79,10 +83,27 @@ impl server::Handler for Echo {
         id: ChannelId,
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        self.channels.remove(&id);
+        self.shell = Some(id);
         if self.deny_shell {
             s.channel_failure(id)
         } else {
             s.channel_success(id)
+        }
+    }
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        s: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        let channel = self.channels.remove(&id).unwrap();
+        if name == "sftp" && self.allow_sftp {
+            s.channel_success(id)?;
+            russh_sftp::server::run(channel.into_stream(), files::fixture::Memory::demo()).await;
+            Ok(())
+        } else {
+            s.channel_failure(id)
         }
     }
     async fn data(
@@ -91,6 +112,9 @@ impl server::Handler for Echo {
         data: &[u8],
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if Some(id) != self.shell {
+            return Ok(());
+        }
         if data == b"exit\r" {
             s.eof(id)?;
             s.close(id)
@@ -139,6 +163,9 @@ async fn fixture_with_key(
     cfg.keys.push(key);
     let auth = Arc::new(AtomicBool::new(false));
     let handler = Echo {
+        channels: Default::default(),
+        shell: None,
+        allow_sftp: false,
         flexible_size: false,
         allowed: keyfile.as_ref().map(|k| k.1.clone()),
         attempted: auth.clone(),
@@ -291,6 +318,9 @@ fn loopback(
     rt.spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let handler = Echo {
+                channels: Default::default(),
+                shell: None,
+                allow_sftp: true,
                 flexible_size: true,
                 allowed: None,
                 attempted: attempted.clone(),
@@ -441,4 +471,57 @@ async fn dropping_one_live_session_releases_only_its_connection() {
         .await
         .unwrap()
         .unwrap();
+}
+
+async fn wait_files(s: &mut Session, ready: impl Fn(&files::Panel) -> bool) {
+    timeout(Duration::from_secs(6), async {
+        loop {
+            s.files.poll();
+            if ready(&s.files) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("SFTP callback");
+}
+#[tokio::test]
+async fn refused_sftp_leaves_shell_alive() {
+    let mut f = fixture("fixture", false).await;
+    f.trust.send(true).unwrap();
+    assert!(matches!(next(&mut f.client).await, Event::Ready));
+    f.client.files.toggle();
+    wait_files(&mut f.client, files::Panel::refused).await;
+    f.client.input.send(b"alive".to_vec()).await.unwrap();
+    assert!(matches!(next(&mut f.client).await,Event::Data(b) if b==b"alive"));
+}
+#[test]
+fn files_and_shell_share_authenticated_connection() {
+    let dir = storage::tests::Temp::new();
+    let mut app = App::new(dir.open()).unwrap();
+    let ctx = egui::Context::default();
+    let (profile, attempted) = loopback(&app.rt, &mut app.store, true);
+    app.start(
+        &ctx,
+        Request {
+            profile,
+            secret: Default::default(),
+        },
+        None,
+    );
+    wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+    attempted.store(false, Ordering::SeqCst);
+    let s = app.tabs[0].session.as_mut().unwrap();
+    app.rt.block_on(async {
+        s.files.toggle();
+        wait_files(s, files::Panel::listed).await;
+        let dest = dir.0.join("demo.txt");
+        s.files.download_demo(dest.clone());
+        s.input.send(b"echo".to_vec()).await.unwrap();
+        assert!(matches!(next(s).await,Event::Data(d) if d==b"echo"));
+        wait_files(s, |p| p.running() == 0).await;
+        assert_eq!(std::fs::read(dest).unwrap(), b"RustSSH demo\n");
+        assert!(!attempted.load(Ordering::SeqCst));
+    });
 }

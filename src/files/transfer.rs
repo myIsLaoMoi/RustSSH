@@ -463,3 +463,7 @@ pub(super) async fn run(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
         Work::Edit => unreachable!(),
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

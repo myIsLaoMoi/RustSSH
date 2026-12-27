@@ -893,3 +893,16 @@ impl Panel {
         }
     }
 }
+
+#[cfg(test)]
+impl Panel {
+    pub(crate) fn listed(&self) -> bool {
+        self.dir == "/" && self.entries.len() == 4
+    }
+    pub(crate) fn refused(&self) -> bool {
+        self.issue.contains("拒绝")
+    }
+    pub(crate) fn download_demo(&mut self, path: PathBuf) {
+        self.enqueue("/hello.txt".into(), Work::Download(path));
+    }
+}

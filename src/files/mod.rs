@@ -1,5 +1,7 @@
 //! Each tab owns a separate UI endpoint. The service is polled alongside its shell.
 mod cwd;
+#[cfg(test)]
+pub(crate) mod fixture;
 mod transfer;
 mod ui;
 
