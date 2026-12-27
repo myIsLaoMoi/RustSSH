@@ -63,7 +63,10 @@ impl Tab {
         }
     }
     pub fn pending(&self) -> bool {
-        self.error.is_some() || self.verify.is_some() || self.prompt.is_some()
+        self.error.is_some()
+            || self.verify.is_some()
+            || self.prompt.is_some()
+            || self.session.as_ref().is_some_and(|s| s.files.pending())
     }
     pub fn dot(&self) -> Color {
         if self.live {
@@ -108,8 +111,9 @@ impl Tab {
     }
     pub fn poll(&mut self, ctx: &egui::Context, store: &mut Store, active: bool) {
         let mut budget: usize = if active { 256 * 1024 } else { 64 * 1024 };
-        if let Some(s) = &self.session {
+        if let Some(s) = &mut self.session {
             s.set_visible(active);
+            s.files.poll();
         }
         while let Some(s) = &mut self.session {
             match s.events.try_recv() {
@@ -148,6 +152,7 @@ impl Tab {
                     }
                 }
                 Ok(Event::Data(bytes)) => {
+                    s.files.observe(&bytes);
                     self.terminal.feed(&bytes);
                     budget = budget.saturating_sub(bytes.len());
                     if budget == 0 {
@@ -171,7 +176,12 @@ impl Tab {
         self.send(bytes);
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, store: &Store) {
-        if let Some(error) = &self.error {
+        if let Some(s) = &mut self.session
+            && s.files.pending()
+        {
+            let input = s.files.dialog(ctx);
+            self.send(input);
+        } else if let Some(error) = &self.error {
             let m = dialog("error").show(ctx, |ui| {
                 ui.set_width(460.);
                 ui.label(RichText::new(self.profile.label()).color(RED).size(18.));

@@ -1,0 +1,895 @@
+use super::*;
+use crate::{BLUE, INK, LIGHT, QUIET, RED, dialog, primary};
+use egui::{
+    Align, Align2, Button, Color32, FontId, Frame, Key, Layout, Margin, Rect, RichText, ScrollArea,
+    Sense, TextEdit, Ui, vec2,
+};
+use std::collections::{HashSet, VecDeque};
+
+pub(super) fn bytes(n: u64) -> String {
+    let mut value = n as f64;
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024. || unit == "TiB" {
+            return if unit == "B" {
+                format!("{n} B")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+        value /= 1024.;
+    }
+    unreachable!()
+}
+fn timestamp(epoch: Option<u32>) -> String {
+    let fmt = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]");
+    epoch
+        .and_then(|v| time::OffsetDateTime::from_unix_timestamp(v.into()).ok())
+        .and_then(|t| t.format(fmt).ok())
+        .unwrap_or_else(|| "—".into())
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Enter,
+    Upload,
+    Download,
+    Create,
+    Folder,
+    Rename,
+    Remove,
+    Mode,
+    Edit,
+    Copy,
+    Query,
+    Cd,
+    Reset,
+}
+enum Sheet {
+    Input(Act, String, String),
+    Confirm(Act, Vec<String>),
+    Upload(String, Vec<PathBuf>),
+    Overwrite(u64, String, oneshot::Sender<bool>),
+}
+struct Row {
+    task: Task,
+    message: String,
+    percent: f32,
+    done: bool,
+    failed: bool,
+    copy: Option<PathBuf>,
+}
+enum Pick {
+    Upload(String, Vec<PathBuf>),
+    Download(PathBuf, Vec<String>),
+}
+pub struct Panel {
+    tx: mpsc::UnboundedSender<Cmd>,
+    rx: mpsc::UnboundedReceiver<Update>,
+    endpoint: String,
+    pub visible: bool,
+    busy: bool,
+    reload: bool,
+    path: String,
+    dir: String,
+    entries: Vec<Entry>,
+    selected: HashSet<String>,
+    anchor: Option<usize>,
+    hidden: bool,
+    show_tasks: bool,
+    tasks: Vec<Row>,
+    serial: u64,
+    sheets: VecDeque<Sheet>,
+    issue: String,
+    message: String,
+    picker: Option<oneshot::Receiver<Option<Pick>>>,
+    tracker: cwd::Tracker,
+    follow: bool,
+    query: Option<std::time::Instant>,
+    next_dir: Option<String>,
+}
+impl Panel {
+    pub(super) fn new(
+        tx: mpsc::UnboundedSender<Cmd>,
+        rx: mpsc::UnboundedReceiver<Update>,
+        endpoint: String,
+    ) -> Self {
+        Self {
+            tx,
+            rx,
+            endpoint,
+            visible: false,
+            busy: false,
+            reload: false,
+            path: String::new(),
+            dir: String::new(),
+            entries: vec![],
+            selected: HashSet::new(),
+            anchor: None,
+            hidden: false,
+            show_tasks: false,
+            tasks: vec![],
+            serial: 0,
+            sheets: VecDeque::new(),
+            issue: String::new(),
+            message: String::new(),
+            picker: None,
+            tracker: Default::default(),
+            follow: false,
+            query: None,
+            next_dir: None,
+        }
+    }
+    pub fn running(&self) -> usize {
+        self.tasks.iter().filter(|j| !j.done).count()
+    }
+    pub fn pending(&self) -> bool {
+        !self.sheets.is_empty()
+    }
+    pub fn toggle(&mut self) {
+        self.visible = !self.visible;
+        if self.visible && self.dir.is_empty() && !self.busy {
+            self.go(".".into());
+        }
+    }
+    fn go(&mut self, path: String) {
+        if self.busy {
+            self.next_dir = Some(path);
+            return;
+        }
+        self.busy = true;
+        self.issue.clear();
+        self.message = "正在读取目录…".into();
+        let _ = self.tx.send(Cmd::List(path));
+    }
+    fn refresh(&mut self) {
+        if self.dir.is_empty() {
+            self.go(".".into());
+        } else {
+            self.go(self.dir.clone());
+        }
+    }
+    fn change(&mut self, op: Change) {
+        self.busy = true;
+        self.issue.clear();
+        self.message = "正在处理…".into();
+        let _ = self.tx.send(Cmd::Change(op));
+    }
+    pub fn observe(&mut self, data: &[u8]) {
+        if self.visible
+            && (self.follow || self.query.is_some())
+            && let Some(path) = self.tracker.feed(data)
+        {
+            self.query = None;
+            if path != self.dir {
+                self.next_dir = Some(path);
+            }
+        }
+    }
+    fn enqueue(&mut self, remote: String, work: Work) {
+        if self
+            .tasks
+            .iter()
+            .any(|j| !j.done && j.task.remote == remote && j.task.work == work)
+        {
+            self.issue = "该任务已经在队列中".into();
+            return;
+        }
+        self.serial += 1;
+        let task = Task {
+            id: self.serial,
+            endpoint: self.endpoint.clone(),
+            remote,
+            work,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        self.tasks.push(Row {
+            task: task.clone(),
+            message: "排队中".into(),
+            percent: 0.,
+            done: false,
+            failed: false,
+            copy: None,
+        });
+        self.show_tasks = true;
+        self.visible = true;
+        let _ = self.tx.send(Cmd::Job(task));
+    }
+    fn upload(&mut self, dir: String, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.sheets.push_back(Sheet::Upload(dir, paths));
+        }
+    }
+    fn pick(&mut self, ctx: &egui::Context, download: Option<Vec<String>>) {
+        let dir = self.dir.clone();
+        let ctx = ctx.clone();
+        let (tx, rx) = oneshot::channel();
+        self.picker = Some(rx);
+        std::thread::spawn(move || {
+            let picker = rfd::FileDialog::new();
+            let action = match download {
+                Some(names) => picker
+                    .set_title("选择下载目录")
+                    .pick_folder()
+                    .map(|p| Pick::Download(p, names)),
+                None => picker
+                    .set_title("上传文件（可多选）")
+                    .pick_files()
+                    .map(|v| Pick::Upload(dir, v)),
+            };
+            let _ = tx.send(action);
+            ctx.request_repaint();
+        });
+    }
+    pub fn poll(&mut self) {
+        if let Some(rx) = &mut self.picker {
+            match rx.try_recv() {
+                Ok(Some(pick)) => {
+                    self.picker = None;
+                    match pick {
+                        Pick::Upload(dir, v) => self.upload(dir, v),
+                        Pick::Download(dir, names) => {
+                            for remote in names {
+                                let name = remote.rsplit('/').next().unwrap();
+                                if !transfer::windows_name(name) {
+                                    self.issue = format!("Windows 文件名无效，已跳过：{name}");
+                                    continue;
+                                }
+                                let path = dir.join(name);
+                                self.enqueue(remote, Work::Download(path));
+                            }
+                        }
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) => (),
+                _ => self.picker = None,
+            }
+        }
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Update::Listing(result) => {
+                    self.busy = false;
+                    self.message.clear();
+                    match result {
+                        Ok((dir, entries)) => {
+                            if dir != self.dir {
+                                self.selected.clear();
+                            }
+                            self.anchor = None;
+                            self.path = dir.clone();
+                            self.dir = dir;
+                            self.entries = entries;
+                            self.selected
+                                .retain(|name| self.entries.iter().any(|e| &e.name == name));
+                        }
+                        Err(e) => self.issue = format!("读取失败：{e:#}"),
+                    }
+                }
+                Update::Changed(result) => {
+                    self.busy = false;
+                    self.selected.clear();
+                    self.refresh();
+                    if let Err(e) = result {
+                        self.issue = format!("操作失败：{e:#}");
+                    }
+                }
+                Update::Question(id, body, tx) => {
+                    self.sheets.push_back(Sheet::Overwrite(id, body, tx));
+                    if let Some(j) = self.row(id) {
+                        j.message = "等待确认覆盖".into();
+                    }
+                }
+                Update::Progress(id, message, percent) => {
+                    if let Some(j) = self.row(id) {
+                        j.percent = percent;
+                        j.message = message;
+                    }
+                }
+                Update::Synced(id, path) => {
+                    if let Some(j) = self.row(id) {
+                        j.message = if j.copy.is_some() {
+                            "已回传 · 监听保存中"
+                        } else {
+                            "编辑中 · 保存后自动回传"
+                        }
+                        .into();
+                        j.copy = Some(path);
+                        j.percent = 1.;
+                    }
+                    self.reload = true;
+                }
+                Update::Finished(id, result) => {
+                    self.sheets
+                        .retain(|s| !matches!(s,Sheet::Overwrite(x,_,_) if *x==id));
+                    if let Some(j) = self.row(id) {
+                        j.done = true;
+                        j.failed = result.is_err();
+                        j.message = match result {
+                            Ok(()) => {
+                                j.percent = 1.;
+                                if j.task.work == Work::Edit {
+                                    "已停止监听".into()
+                                } else {
+                                    "已完成".into()
+                                }
+                            }
+                            Err(e) => format!("{e:#}"),
+                        };
+                        if !matches!(j.task.work, Work::Download(_)) {
+                            self.reload = true;
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .query
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(6))
+        {
+            self.query = None;
+            self.issue = "终端未返回路径，请确认已回到 Shell 提示符。".into();
+        }
+        if self.visible && !self.busy && !self.pending() {
+            if let Some(path) = self.next_dir.take() {
+                self.reload = false;
+                self.go(path);
+            } else if self.reload {
+                self.reload = false;
+                self.refresh();
+            }
+        }
+    }
+    fn row(&mut self, id: u64) -> Option<&mut Row> {
+        self.tasks.iter_mut().find(|j| j.task.id == id)
+    }
+    fn action(&mut self, ctx: &egui::Context, act: Act) {
+        let names: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| self.selected.contains(&e.name))
+            .map(|e| child(&self.dir, &e.name))
+            .collect();
+        let first = names.first().cloned().unwrap_or_default();
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| self.selected.contains(&e.name));
+        self.issue.clear();
+        match act {
+            Act::Reset => {
+                let _ = self.tx.send(Cmd::Reset);
+                self.refresh();
+            }
+            Act::Enter => self.go(first),
+            Act::Query | Act::Cd => self
+                .sheets
+                .push_back(Sheet::Confirm(act, vec![self.dir.clone()])),
+            Act::Upload => self.pick(ctx, None),
+            Act::Download => {
+                if self.entries.iter().any(|e| {
+                    self.selected.contains(&e.name) && (e.attr.is_dir() || e.attr.is_symlink())
+                }) {
+                    self.issue = "请选择一个或多个普通文件下载".into();
+                } else {
+                    self.pick(ctx, Some(names));
+                }
+            }
+            Act::Create | Act::Folder => {
+                self.sheets
+                    .push_back(Sheet::Input(act, String::new(), String::new()))
+            }
+            Act::Rename => {
+                if let Some(e) = entry {
+                    self.sheets
+                        .push_back(Sheet::Input(act, first, e.name.clone()));
+                }
+            }
+            Act::Mode => {
+                if let Some(e) = entry {
+                    self.sheets.push_back(Sheet::Input(
+                        act,
+                        first,
+                        format!("{:03o}", e.attr.permissions.unwrap_or(0) & 0o7777),
+                    ));
+                }
+            }
+            Act::Remove | Act::Edit => self.sheets.push_back(Sheet::Confirm(act, names)),
+            Act::Copy => ctx.copy_text(names.join("\r\n")),
+        }
+    }
+    pub fn dialog(&mut self, ctx: &egui::Context) -> Vec<u8> {
+        let Some(sheet) = self.sheets.front_mut() else {
+            return vec![];
+        };
+        let mut valid = true;
+        let mut button = "确定";
+        let modal=dialog("file-dialog").show(ctx,|ui|{
+            ui.set_width(462.);
+            ui.colored_label(QUIET,&self.endpoint);
+            match sheet{
+                Sheet::Input(act,old,value)=>{
+                    ui.heading(match act{Act::Folder=>"新建文件夹",Act::Mode=>"修改权限",Act::Rename=>"重命名",_=>"新建文件"});
+                    ui.label(if old.is_empty(){&self.dir}else{old});
+                    ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
+                    valid=if *act==Act::Mode{
+                        ui.label("使用三位或四位八进制权限，例如 644、755。");
+                        (3..=4).contains(&value.len()) && value.bytes().all(|d|(b'0'..=b'7').contains(&d))
+                    }else{valid_name(value)};
+                }
+                Sheet::Upload(dir,paths)=>{
+                    ui.heading(format!("上传 {} 个文件？",paths.len()));
+                    ui.label(format!("远程目录  {dir}"));
+                    ScrollArea::vertical().max_height(148.).show(ui,|ui|for p in paths.iter(){ui.label(p.display().to_string());});
+                    ui.colored_label(QUIET,"同名文件会单独询问。中断后重新选择同一文件可续传。");
+                    button="开始上传";
+                }
+                Sheet::Confirm(act,paths)=>{
+                    match act{
+                        Act::Remove=>{
+                            ui.heading(format!("删除 {} 项？",paths.len()));
+                            ui.colored_label(RED,"将永久删除远端文件或空目录，无法撤销。非空目录会保留。");
+                            button="确认删除";
+                        }
+                        Act::Edit=>{
+                            ui.heading("使用系统默认文本编辑器？");
+                            ui.label("在本机创建 .txt 副本。保存后自动覆盖此远端文件，直到你在任务列表中停止监听。若远端内容变化则停止回传。");
+                            ui.colored_label(QUIET,"仅限 8 MiB 内的普通文本。请在关闭编辑器后停止监听。");
+                            button="编辑并同步";
+                        }
+                        Act::Cd|Act::Query=>{
+                            ui.heading(if *act==Act::Cd{"切换终端目录？"}else{"读取终端当前目录？"});
+                            ui.label("将向当前终端发送下方命令，请确认已回到空白的 POSIX Shell 提示符。");
+                            let cmd=if *act==Act::Cd{cwd::cd(&paths[0]).unwrap_or_default()}else{cwd::QUERY.into()};
+                            ui.monospace(cmd.trim_end());
+                            valid = !cmd.is_empty();
+                            button="发送命令";
+                        }
+                        _=>()
+                    }
+                    if matches!(act,Act::Remove|Act::Edit){
+                        ScrollArea::vertical().max_height(145.).show(ui,|ui|for p in paths.iter(){ui.label(p);});
+                    }
+                }
+                Sheet::Overwrite(_,message,_)=>{
+                    ui.heading("目标文件已存在");
+                    ui.colored_label(RED,message.as_str());
+                    ui.label("完成传输后替换目标。取消将跳过此文件。");
+                    button="确认覆盖";
+                }
+            }
+            ui.add_space(8.);
+            ui.horizontal(|ui|(ui.button("  取消  ").clicked(),ui.add_enabled(valid,primary(button)).clicked())).inner
+        });
+        let cancel = modal.should_close() || modal.inner.0;
+        if cancel || modal.inner.1 {
+            let sheet = self.sheets.pop_front().unwrap();
+            if let Sheet::Overwrite(_, _, reply) = sheet {
+                let _ = reply.send(!cancel);
+            } else if !cancel {
+                match sheet {
+                    Sheet::Input(act, old, value) => {
+                        let path = child(&self.dir, &value);
+                        let op = match act {
+                            Act::Rename => Change::Rename(old, path),
+                            Act::Mode => Change::Mode(old, u32::from_str_radix(&value, 8).unwrap()),
+                            _ => Change::Create(path, act == Act::Folder),
+                        };
+                        self.change(op);
+                    }
+                    Sheet::Confirm(act, paths) => match act {
+                        Act::Remove => self.change(Change::Remove(paths)),
+                        Act::Edit => self.enqueue(paths[0].clone(), Work::Edit),
+                        Act::Cd => return cwd::cd(&paths[0]).unwrap_or_default().into_bytes(),
+                        Act::Query => {
+                            self.query = Some(std::time::Instant::now());
+                            ctx.request_repaint_after(Duration::from_secs(7));
+                            return cwd::QUERY.as_bytes().to_vec();
+                        }
+                        _ => (),
+                    },
+                    Sheet::Upload(dir, paths) => {
+                        for path in paths {
+                            if let Some(name) = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|n| valid_name(n))
+                            {
+                                self.enqueue(child(&dir, name), Work::Upload(path));
+                            } else {
+                                self.issue = "已跳过无效的本地文件名".into();
+                            }
+                        }
+                    }
+                    Sheet::Overwrite(..) => unreachable!(),
+                }
+            }
+            ctx.request_repaint();
+        }
+        vec![]
+    }
+
+    fn queue(&mut self, ui: &mut Ui) {
+        let mut retry = None;
+        ui.horizontal(|ui| {
+            if ui.button("清除已完成").clicked() {
+                self.tasks.retain(|t| !t.done || t.failed);
+            }
+            if ui.button("取消全部传输").clicked() {
+                for j in &self.tasks {
+                    if j.task.work != Work::Edit {
+                        j.task.stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            ui.colored_label(QUIET, "取消后可重试续传，悬停查看完整路径");
+        });
+        ScrollArea::vertical()
+            .id_salt("jobs")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.tasks.is_empty() {
+                    ui.colored_label(QUIET, "暂无传输任务");
+                }
+                for j in self.tasks.iter().rev() {
+                    ui.horizontal(|ui| {
+                        let (name, local) = match &j.task.work {
+                            Work::Download(p) => ("下载", Some(p)),
+                            Work::Upload(p) => ("上传", Some(p)),
+                            Work::Edit => ("编辑", j.copy.as_ref()),
+                        };
+                        let file = j.task.remote.rsplit('/').next().unwrap_or("");
+                        let detail = format!(
+                            "{}\n{}\n{}",
+                            j.task.remote,
+                            local.map(|p| p.display().to_string()).unwrap_or_default(),
+                            j.message
+                        );
+                        let w = ui.available_width();
+                        ui.add_sized(
+                            [w * 0.28, 26.],
+                            egui::Label::new(format!("{name}    {file}")).truncate(),
+                        )
+                        .on_hover_text(&detail);
+                        ui.add(
+                            egui::ProgressBar::new(j.percent)
+                                .desired_width(w * 0.16)
+                                .show_percentage(),
+                        );
+                        ui.add_sized(
+                            [w * 0.35, 26.],
+                            egui::Label::new(RichText::new(&j.message).color(if j.failed {
+                                RED
+                            } else {
+                                QUIET
+                            }))
+                            .truncate(),
+                        )
+                        .on_hover_text(&detail);
+                        if !j.done {
+                            if ui
+                                .button(if j.task.work == Work::Edit {
+                                    "停止监听"
+                                } else {
+                                    "取消"
+                                })
+                                .clicked()
+                            {
+                                j.task.stop.store(true, Ordering::Relaxed);
+                            }
+                        } else if j.failed && ui.button("重试").clicked() {
+                            retry = Some(j.task.clone());
+                        }
+                        if let Some(path) = &j.copy
+                            && ui
+                                .button("路径")
+                                .on_hover_text("复制本地副本路径")
+                                .clicked()
+                        {
+                            ui.ctx().copy_text(path.display().to_string());
+                        }
+                    });
+                }
+            });
+        if let Some(t) = retry {
+            self.enqueue(t.remote, t.work);
+        }
+    }
+    fn table(&mut self, ui: &mut Ui, act: &mut Option<Act>) {
+        let rows: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| self.hidden || !e.name.starts_with('.'))
+            .collect();
+        let columns = |ui: &mut Ui, row: Option<&Entry>, sel: bool| {
+            let (r, resp) = ui.allocate_exact_size(
+                vec2(ui.available_width(), 24.),
+                if row.is_some() {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let p = ui.painter_at(r);
+            if sel {
+                p.rect_filled(r, 3., Color32::from_rgb(212, 231, 255));
+            } else if resp.hovered() || row.is_none() {
+                p.rect_filled(r, 3., LIGHT);
+            }
+            let (kind, name, size, mode, stamp) = match row {
+                None => (
+                    "类型",
+                    "名称",
+                    "大小".into(),
+                    "权限".into(),
+                    "修改时间 (UTC)".into(),
+                ),
+                Some(e) => (
+                    e.kind(),
+                    e.name.as_str(),
+                    if e.attr.is_dir() {
+                        "—".into()
+                    } else {
+                        e.attr.size.map(bytes).unwrap_or_else(|| "—".into())
+                    },
+                    e.attr
+                        .permissions
+                        .map_or_else(|| "—".into(), |v| format!("{:03o}", v & 0o7777)),
+                    timestamp(e.attr.mtime),
+                ),
+            };
+            let w = r.width();
+            for (x, end, text, color) in [
+                (8., 53., kind, QUIET),
+                (
+                    55.,
+                    w - 322.,
+                    name,
+                    if row.is_some_and(|e| e.attr.is_dir()) {
+                        BLUE
+                    } else {
+                        INK
+                    },
+                ),
+                (w - 315., w - 220., &size, QUIET),
+                (w - 213., w - 156., &mode, QUIET),
+                (w - 150., w, &stamp, QUIET),
+            ] {
+                let clip =
+                    Rect::from_min_max(r.left_top() + vec2(x, 0.), r.left_bottom() + vec2(end, 0.))
+                        .intersect(ui.clip_rect());
+                p.with_clip_rect(clip).text(
+                    r.left_center() + vec2(x, 0.),
+                    Align2::LEFT_CENTER,
+                    text,
+                    FontId::proportional(13.),
+                    color,
+                );
+            }
+            resp
+        };
+        columns(ui, None, false);
+        ScrollArea::vertical()
+            .id_salt(("list", &self.dir))
+            .auto_shrink([false, false])
+            .show_rows(ui, 24., rows.len(), |ui, range| {
+                for i in range {
+                    let e = rows[i];
+                    let selected = self.selected.contains(&e.name);
+                    let r = columns(ui, Some(e), selected).on_hover_text(&e.name);
+                    if r.clicked() || r.double_clicked() || (r.secondary_clicked() && !selected) {
+                        let modifiers = ui.input(|input| input.modifiers);
+                        if modifiers.shift
+                            && let Some(a) = self.anchor.filter(|a| *a < rows.len())
+                        {
+                            self.selected.clear();
+                            for item in &rows[a.min(i)..=a.max(i)] {
+                                self.selected.insert(item.name.clone());
+                            }
+                        } else {
+                            if !modifiers.ctrl || r.double_clicked() || r.secondary_clicked() {
+                                self.selected.clear();
+                            }
+                            if !self.selected.insert(e.name.clone()) {
+                                self.selected.remove(&e.name);
+                            }
+                            self.anchor = Some(i);
+                        }
+                    }
+                    if r.double_clicked() {
+                        *act = Some(if e.attr.is_dir() || e.attr.is_symlink() {
+                            Act::Enter
+                        } else {
+                            Act::Edit
+                        });
+                    }
+                    r.context_menu(|ui| {
+                        let one = self.selected.len() == 1;
+                        for (title, a, enabled) in [
+                            (
+                                "打开目录",
+                                Act::Enter,
+                                one && (e.attr.is_dir() || e.attr.is_symlink()),
+                            ),
+                            ("下载", Act::Download, self.picker.is_none()),
+                            ("编辑并自动回传", Act::Edit, one && e.attr.is_regular()),
+                            ("复制完整路径", Act::Copy, true),
+                            ("重命名", Act::Rename, one),
+                            ("修改权限", Act::Mode, one && !e.attr.is_symlink()),
+                            ("删除", Act::Remove, true),
+                        ] {
+                            if ui.add_enabled(enabled, Button::new(title)).clicked() {
+                                *act = Some(a);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+    }
+    pub fn show(&mut self, ui: &mut Ui, id: u64, allow: bool) {
+        let ctx = ui.ctx().clone();
+        if allow && ctx.current_pass_index() == 0 {
+            let files = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|e| e.path().to_owned())
+                    .collect::<Vec<_>>()
+            });
+            if !files.is_empty() {
+                self.visible = true;
+                self.upload(
+                    if self.dir.is_empty() {
+                        ".".into()
+                    } else {
+                        self.dir.clone()
+                    },
+                    files,
+                );
+                if self.dir.is_empty() && !self.busy {
+                    self.refresh();
+                }
+            }
+        }
+        if !self.visible {
+            return;
+        }
+        let max = (ui.available_height() - 100.).max(180.);
+        let mut act = None;
+        egui::Panel::bottom(("sftp", id))
+            .resizable(true)
+            .default_size(250.)
+            .size_range(165.0..=max)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::WHITE)
+                    .inner_margin(Margin::symmetric(12, 5)),
+            )
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(6., 3.);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.show_tasks,
+                        false,
+                        RichText::new("远程文件").strong(),
+                    );
+                    let running = self.running();
+                    ui.selectable_value(
+                        &mut self.show_tasks,
+                        true,
+                        format!("任务  {} / {}", running, self.tasks.len()),
+                    );
+                    if self.busy {
+                        ui.spinner();
+                    }
+                    let status = if !self.issue.is_empty() {
+                        RichText::new(&self.issue).color(RED)
+                    } else if !self.message.is_empty() {
+                        RichText::new(&self.message).color(QUIET)
+                    } else {
+                        RichText::new(format!(
+                            "{} 项   ·   已选 {}   ·   Ctrl / Shift 多选",
+                            self.entries.len(),
+                            self.selected.len()
+                        ))
+                        .color(QUIET)
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("收起").clicked() {
+                            self.visible = false;
+                        }
+                        if !self.issue.is_empty() && ui.button("×").clicked() {
+                            self.issue.clear();
+                        }
+                        ui.add(egui::Label::new(status).truncate())
+                            .on_hover_text(&self.issue);
+                    });
+                });
+                if self.show_tasks {
+                    self.queue(ui);
+                    return;
+                }
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("主目录").clicked() {
+                            self.go(".".into());
+                        }
+                        if ui.button("上一级").clicked() {
+                            self.go(parent(&self.dir).into());
+                        }
+                        let r = ui.add(
+                            TextEdit::singleline(&mut self.path)
+                                .id(egui::Id::unique(("remote-path", id)))
+                                .hint_text("输入远程路径，回车跳转")
+                                .desired_width((ui.available_width() - 242.).max(100.)),
+                        );
+                        if ui.button("转到").clicked()
+                            || (r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)))
+                        {
+                            let path = if self.path.starts_with('/') || self.dir.is_empty() {
+                                self.path.clone()
+                            } else {
+                                child(&self.dir, &self.path)
+                            };
+                            self.go(path);
+                        }
+                        if ui.button("刷新").clicked() {
+                            self.refresh();
+                        }
+                        ui.menu_button("目录联动", |ui| {
+                            ui.checkbox(&mut self.follow, "跟随终端 OSC 7");
+                            if ui.button("读取终端目录").clicked() {
+                                act = Some(Act::Query);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(!self.dir.is_empty(), Button::new("终端切到此目录"))
+                                .clicked()
+                            {
+                                act = Some(Act::Cd);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(self.running() == 0, Button::new("重开 SFTP 通道"))
+                                .clicked()
+                            {
+                                act = Some(Act::Reset);
+                                ui.close();
+                            }
+                        });
+                        if ui.checkbox(&mut self.hidden, "隐藏项").changed() {
+                            self.anchor = None;
+                            if !self.hidden {
+                                self.selected.retain(|n| !n.starts_with('.'));
+                            }
+                        }
+                    });
+                    ui.add_enabled_ui(!self.dir.is_empty(), |ui| {
+                        ui.horizontal(|ui| {
+                            let n = self.selected.len();
+                            for (name, a, ok) in [
+                                ("上传", Act::Upload, self.picker.is_none()),
+                                ("下载", Act::Download, n > 0 && self.picker.is_none()),
+                                ("新建文件", Act::Create, true),
+                                ("新建目录", Act::Folder, true),
+                                ("重命名", Act::Rename, n == 1),
+                                ("权限", Act::Mode, n == 1),
+                                ("编辑", Act::Edit, n == 1),
+                                ("删除", Act::Remove, n > 0),
+                            ] {
+                                if ui.add_enabled(ok, Button::new(name)).clicked() {
+                                    act = Some(a);
+                                }
+                            }
+                            if ui.available_width() > 155. {
+                                ui.colored_label(QUIET, "可从资源管理器拖入文件");
+                            }
+                        });
+                        self.table(ui, &mut act);
+                    });
+                });
+            });
+        if let Some(a) = act {
+            self.action(&ctx, a);
+        }
+    }
+}

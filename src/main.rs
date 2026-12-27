@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod files;
 mod manager;
 mod ssh;
 mod storage;
@@ -63,6 +64,7 @@ impl Close {
 enum Action {
     New,
     Manager,
+    Files,
     Select(u64),
     Duplicate(u64),
     Retry(u64),
@@ -146,6 +148,13 @@ impl App {
     fn perform(&mut self, ctx: &egui::Context, a: Action) {
         match a {
             Action::New => self.manager.new_profile(),
+            Action::Files => {
+                if let Some(i) = self.index(self.active)
+                    && let Some(s) = &mut self.tabs[i].session
+                {
+                    s.files.toggle();
+                }
+            }
             Action::Manager => self.manager.visible = true,
             Action::Select(id) => {
                 self.active = id;
@@ -264,6 +273,19 @@ impl App {
                 {
                     ui.label(self.tabs[i].profile.label());
                 }
+                let jobs: usize = self
+                    .tabs
+                    .iter()
+                    .filter(|t| c.includes(t.id))
+                    .filter_map(|t| t.session.as_ref())
+                    .map(|s| s.files.running())
+                    .sum();
+                if jobs > 0 {
+                    ui.colored_label(
+                        RED,
+                        format!("还有 {jobs} 项传输或编辑任务。断开后将停止传输和自动回传。"),
+                    );
+                }
                 ui.label(format!("将中断 {n} 个会话，正在运行的命令可能停止。"));
                 ui.horizontal(|ui| {
                     (
@@ -313,6 +335,16 @@ impl App {
                     }
                     if ui.button("＋ 新建连接").on_hover_text("Ctrl+N").clicked() {
                         action = Some(Action::New);
+                    }
+                    if let Some(t) = current
+                        && t.live
+                        && let Some(s) = &t.session
+                        && ui
+                            .selectable_label(s.files.visible, "远程文件")
+                            .on_hover_text("展开或收起 SFTP 面板")
+                            .clicked()
+                    {
+                        action = Some(Action::Files);
                     }
                     if current.is_some() {
                         if ui
@@ -583,7 +615,9 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.spacing_mut().item_spacing.y = 0.;
         if ctx.current_pass_index() == 0 && !egui::Popup::is_any_open(&ctx) {
-            if !self.blocked() {
+            let path_focus =
+                ctx.memory(|m| m.has_focus(egui::Id::unique(("remote-path", self.active))));
+            if !self.blocked() && !path_focus {
                 if let Some(a) = self.shortcut(&ctx) {
                     self.perform(&ctx, a);
                 } else if let Some(i) = self.index(self.active) {
@@ -606,6 +640,13 @@ impl App {
             }
         }
         self.panels(ui);
+        let allow = !self.blocked() && !egui::Popup::is_any_open(&ctx);
+        if let Some(i) = self.index(self.active)
+            && self.tabs[i].live
+            && let Some(s) = &mut self.tabs[i].session
+        {
+            s.files.show(ui, self.active, allow);
+        }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(12))
             .show(ui, |ui| self.screen(ui));
@@ -712,6 +753,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustSSH")
+            .with_drag_and_drop(true)
             .with_inner_size([1080., 700.])
             .with_min_inner_size([680., 460.]),
         ..Default::default()

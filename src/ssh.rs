@@ -61,6 +61,7 @@ impl Events {
 // Each attempt owns its own queues. Dropping the session cancels even an
 // unfinished handshake and prevents events leaking into the next session.
 pub struct Session {
+    pub files: crate::files::Panel,
     pub events: mpsc::Receiver<Event>,
     pub input: mpsc::Sender<Vec<u8>>,
     pub size: watch::Sender<Size>,
@@ -83,6 +84,10 @@ impl Session {
         let (size, sizes) = watch::channel(size);
         let (cancel, stop) = oneshot::channel();
         let visible = Arc::new(AtomicBool::new(true));
+        let (files, pipe) = crate::files::pair(
+            ctx.clone(),
+            format!("{}@[{}]:{}", login.user, login.host, login.port),
+        );
         let sink = Events {
             tx,
             ctx,
@@ -92,12 +97,13 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = stop => (),
-                result = run(login, rx, sizes, &sink) => {
+                result = run(login, rx, sizes, &sink,pipe) => {
                     let _ = sink.send(Event::Closed(result)).await;
                 }
             }
         });
         Self {
+            files,
             events,
             input,
             size,
@@ -107,7 +113,7 @@ impl Session {
     }
 }
 
-struct Handler(Events);
+pub(crate) struct Handler(Events);
 impl client::Handler for Handler {
     type Error = russh::Error;
     async fn check_server_key(
@@ -184,6 +190,7 @@ async fn run(
     mut input: mpsc::Receiver<Vec<u8>>,
     mut size: watch::Receiver<Size>,
     events: &Events,
+    pipe: crate::files::Pipe,
 ) -> Result<()> {
     if login.key.is_none() && login.password.is_empty() {
         let (tx, rx) = oneshot::channel();
@@ -239,8 +246,11 @@ async fn run(
     .await
     .context("认证或终端启动超时")??;
     events.send(Event::Ready).await?;
+    let service = pipe.serve(&session);
+    tokio::pin!(service);
     loop {
         tokio::select! {
+            _ = &mut service => break,
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                     events.send(Event::Data(data.to_vec())).await?;
