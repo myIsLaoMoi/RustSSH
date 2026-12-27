@@ -18,6 +18,7 @@ struct Echo {
     channels: std::collections::HashMap<ChannelId, Channel<server::Msg>>,
     shell: Option<ChannelId>,
     allow_sftp: bool,
+    samples: u64,
     flexible_size: bool,
     allowed: Option<russh::keys::PublicKey>,
     attempted: Arc<AtomicBool>,
@@ -90,6 +91,28 @@ impl server::Handler for Echo {
         } else {
             s.channel_success(id)
         }
+    }
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        cmd: &[u8],
+        s: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&id);
+        if self.flexible_size
+            && let Some(data) = monitor::tests::response(cmd, self.samples)
+        {
+            self.samples += 1;
+            s.channel_success(id)?;
+            for chunk in data.as_bytes().chunks(47) {
+                s.data(id, chunk.to_vec())?;
+            }
+            s.exit_status_request(id, 0)?;
+            s.eof(id)?;
+        } else {
+            s.channel_failure(id)?;
+        }
+        s.close(id)
     }
     async fn subsystem_request(
         &mut self,
@@ -166,6 +189,7 @@ async fn fixture_with_key(
         channels: Default::default(),
         shell: None,
         allow_sftp: false,
+        samples: 0,
         flexible_size: false,
         allowed: keyfile.as_ref().map(|k| k.1.clone()),
         attempted: auth.clone(),
@@ -321,6 +345,7 @@ fn loopback(
                 channels: Default::default(),
                 shell: None,
                 allow_sftp: true,
+                samples: 0,
                 flexible_size: true,
                 allowed: None,
                 attempted: attempted.clone(),
@@ -524,4 +549,78 @@ fn files_and_shell_share_authenticated_connection() {
         assert_eq!(std::fs::read(dest).unwrap(), b"RustSSH demo\n");
         assert!(!attempted.load(Ordering::SeqCst));
     });
+}
+
+#[tokio::test]
+async fn rejected_monitor_does_not_end_shell() {
+    let mut f = fixture("fixture", false).await;
+    f.trust.send(true).unwrap();
+    let client = &mut f.client;
+    assert!(matches!(next(client).await, Event::Ready));
+    client.monitor.set_active(true);
+    client.monitor.toggle();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            client.monitor.poll();
+            if client.monitor.failed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.input.send(b"ok".to_vec()).await.unwrap();
+    assert!(matches!(next(client).await, Event::Data(d) if d==b"ok"));
+}
+#[test]
+fn monitor_and_sftp_share_session_and_pause_when_hidden() {
+    let dir = storage::tests::Temp::new();
+    let mut app = App::new(dir.open()).unwrap();
+    let ctx = egui::Context::default();
+    let (profile, auth) = loopback(&app.rt, &mut app.store, true);
+    app.start(
+        &ctx,
+        Request {
+            profile,
+            secret: Default::default(),
+        },
+        None,
+    );
+    wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+    auth.store(false, Ordering::SeqCst);
+    app.perform(&ctx, Action::Monitor);
+    app.perform(&ctx, Action::Files);
+    wait_for(&mut app, &ctx, |a| {
+        let s = a.tabs[0].session.as_ref().unwrap();
+        s.files.listed() && s.monitor.has_data()
+    });
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].session.as_ref().unwrap().monitor.reading() == Some(0.3)
+    });
+    let s = app.tabs[0].session.as_mut().unwrap();
+    s.monitor.show_processes();
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].session.as_ref().unwrap().monitor.process_count() == 3
+    });
+    assert!(!auth.load(Ordering::SeqCst));
+    app.perform(&ctx, Action::Duplicate(1));
+    wait_for(&mut app, &ctx, |a| a.tabs[1].live);
+    assert!(!app.tabs[0].session.as_ref().unwrap().monitor.has_data());
+    assert!(!app.tabs[1].session.as_ref().unwrap().monitor.visible);
+    app.perform(&ctx, Action::Select(1));
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].session.as_ref().unwrap().monitor.has_data()
+    });
+    assert!(
+        app.tabs[0]
+            .session
+            .as_ref()
+            .unwrap()
+            .monitor
+            .reading()
+            .is_none()
+    );
+    app.perform(&ctx, Action::Monitor);
+    assert!(!app.tabs[0].session.as_ref().unwrap().monitor.has_data());
 }

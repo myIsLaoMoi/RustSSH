@@ -2,7 +2,7 @@
 //! panel enables it. Configuration changes invalidate any in-flight sample.
 mod linux;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
