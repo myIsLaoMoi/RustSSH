@@ -223,7 +223,9 @@ fn login_dialog_keyboard_navigation_and_cancel() {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| app.dialogs(ui.ctx()));
+        ctx.run_ui(input, |ui| app.dialogs(ui.ctx()))
+            .textures_delta
+            .clear();
     };
     let key = |key| egui::Event::Key {
         key,

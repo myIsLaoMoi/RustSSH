@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ssh;
+mod storage;
 mod terminal;
 #[cfg(test)]
 mod tests;

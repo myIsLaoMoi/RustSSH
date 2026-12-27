@@ -410,11 +410,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let output = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             if ui.ctx().current_pass_index() == 0 {
                 assert_eq!(t.input(ui.ctx(), true), "\x03abc好".as_bytes());
             }
         });
+        output.textures_delta.clear();
         assert!(
             output
                 .platform_output
