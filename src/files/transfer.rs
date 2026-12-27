@@ -127,28 +127,69 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     task.check()
 }
 
-// Check the beginning and the boundary before seeking to a saved offset.
-// The temporary name is also tied to the source version and endpoint.
-async fn check_part(s: &Sftp, remote: &str, local: &Path, len: u64) -> Result<()> {
+// Validate every byte of an existing prefix, including the middle of sparse
+// partial files left by an interrupted pipelined write. Keep memory bounded.
+async fn check_part(
+    s: &Sftp,
+    remote: &str,
+    local: &mut fs::File,
+    len: u64,
+    t: &Task,
+    sink: &Sink,
+) -> Result<()> {
     if len == 0 {
         return Ok(());
     }
+    sink.send(Update::Progress(
+        t.id,
+        format!("正在校验已传的 {}", ui::bytes(len)),
+        0.,
+    ));
     let mut r = s.open(remote).await?;
-    let mut l = fs::File::open(local).await?;
-    let count = len.min(32768) as usize;
-    let (mut a, mut b) = (vec![0; count], vec![0; count]);
-    for offset in [0, len - count as u64] {
-        r.seek(SeekFrom::Start(offset)).await?;
-        l.seek(SeekFrom::Start(offset)).await?;
-        r.read_exact(&mut a).await?;
-        l.read_exact(&mut b).await?;
-        ensure!(a == b, "续传校验失败，已保留临时文件，请检查后移走该文件");
-        if len == count as u64 {
-            break;
-        }
+    let (mut a, mut b) = (vec![0u8; 65536], vec![0u8; 65536]);
+    let mut left = len;
+    while left > 0 {
+        t.check()?;
+        let n = left.min(a.len() as u64) as usize;
+        tokio::try_join!(r.read_exact(&mut a[..n]), local.read_exact(&mut b[..n]))?;
+        ensure!(
+            a[..n] == b[..n],
+            "续传校验失败，已保留临时文件，请检查后移走该文件"
+        );
+        left -= n as u64;
     }
+    r.close().await?;
     Ok(())
 }
+
+async fn open_partial(path: &Path, new: bool, expected: u64) -> Result<fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(new)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .await?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open file owns the live handle throughout this synchronous call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    ensure!(
+        info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "拒绝写入链接或重解析点：{}",
+        path.display()
+    );
+    ensure!(file.metadata().await?.len() == expected, "临时文件已变化");
+    Ok(file)
+}
+
 async fn publish(s: &Sftp, part: &str, dest: &str, old: Option<&Attr>) -> Result<()> {
     ensure!(
         lookup(s, dest).await?.as_ref().map(stamp) == old.map(stamp),
@@ -217,12 +258,12 @@ async fn upload(s: &Sftp, t: &Task, sink: &Sink, path: &Path) -> Result<()> {
         None => 0,
     };
     ensure!(start <= total, "远端临时文件比源文件大，请检查 {part}");
-    check_part(s, &part, path, start)
+    let mut src = fs::File::open(path).await?;
+    check_part(s, &part, &mut src, start, t, sink)
         .await
         .with_context(|| format!("无法续传 {part}"))?;
     t.check()?;
-    let mut src = fs::File::open(path).await?;
-    src.seek(SeekFrom::Start(start)).await?;
+
     let flags = if previous.is_some() {
         Flags::WRITE
     } else {
@@ -275,20 +316,16 @@ async fn download(s: &Sftp, t: &Task, sink: &Sink, path: &Path) -> Result<()> {
     let previous = local_info(&part).await?;
     let start = previous.map_or(0, |a| a.0);
     ensure!(start <= total, "本地临时文件大小异常：{}", part.display());
-    check_part(s, remote, &part, start)
+    let mut dst = open_partial(&part, previous.is_none(), start).await?;
+    check_part(s, remote, &mut dst, start, t, sink)
         .await
         .with_context(|| format!("无法续传 {}", part.display()))?;
     t.check()?;
     let mut src = s.open(remote).await?;
     src.seek(SeekFrom::Start(start)).await?;
-    let mut dst = fs::OpenOptions::new()
-        .write(true)
-        .create_new(previous.is_none())
-        .open(&part)
-        .await?;
-    dst.seek(SeekFrom::Start(start)).await?;
     pump(&mut src, &mut dst, start, total, t, sink).await?;
     dst.sync_all().await?;
+    ensure!(dst.metadata().await?.len() == total, "下载写入大小不符");
     drop(dst);
     src.close().await?;
     ensure!(
@@ -393,33 +430,43 @@ async fn save_edit(s: &Sftp, t: &Task, previous: &[u8], next: &[u8]) -> Result<(
     }
     result
 }
-async fn edit(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
+async fn edit(
+    s: &Sftp,
+    t: &Task,
+    sink: &Sink,
+    launch_editor: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
     let mut saved = {
-        let _slot = SLOTS.acquire().await?;
+        let _slot = slot(t).await?;
         t.check()?;
         read_edit(s, &t.remote).await?.1
     };
     let dir = tempfile::Builder::new().prefix("RustSSH-").tempdir()?;
     let path = dir.path().join("edit.txt");
     fs::write(&path, &saved).await?;
+    let mut last = local_info(&path).await?;
+    t.check()?;
     let launch = path.clone();
-    tokio::task::spawn_blocking(move || open_text(&launch)).await??;
+    tokio::task::spawn_blocking(move || launch_editor(&launch)).await??;
     // Keep a recoverable copy across network loss, program exit or conflicting saves.
     let dir = dir.keep();
     sink.send(Update::Synced(t.id, path.clone()));
-    let mut last = local_info(&path).await?;
     loop {
         tokio::time::sleep(Duration::from_millis(650)).await;
         let info = local_info(&path).await?;
         if t.cancelled() {
-            if info.is_some() && fs::read(&path).await? == saved {
+            if info.is_some_and(|v| v.0 == saved.len() as u64) && fs::read(&path).await? == saved {
                 let _ = fs::remove_file(&path).await;
                 let _ = fs::remove_dir(dir).await;
                 return Ok(());
             }
             bail!("有未回传内容，保留副本：{}", path.display());
         }
-        if info == last || info.is_none() {
+        if info.is_none() {
+            last = None;
+            continue;
+        }
+        if info == last {
             continue;
         }
         ensure!(
@@ -430,13 +477,21 @@ async fn edit(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
         if local_info(&path).await? != info {
             continue;
         }
-        let next = fs::read(&path).await?;
+        let mut next = Vec::new();
+        fs::File::open(&path)
+            .await?
+            .take(EDIT_LIMIT + 1)
+            .read_to_end(&mut next)
+            .await?;
+        if local_info(&path).await? != info {
+            continue;
+        }
         ensure!(
             !next.contains(&0) && next.len() as u64 <= EDIT_LIMIT,
             "仅支持普通文本，已停止回传"
         );
         if next != saved {
-            let _slot = SLOTS.acquire().await?;
+            let _slot = slot(t).await?;
             t.check()?;
             sink.send(Update::Progress(t.id, "正在回传".into(), 0.));
             save_edit(s, t, &saved, &next).await?;
@@ -446,6 +501,17 @@ async fn edit(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
         last = info;
     }
 }
+async fn slot(t: &Task) -> Result<tokio::sync::SemaphorePermit<'static>> {
+    let acquire = SLOTS.acquire();
+    tokio::pin!(acquire);
+    loop {
+        t.check()?;
+        tokio::select! {
+            permit=&mut acquire=>return Ok(permit?),
+            _=tokio::time::sleep(Duration::from_millis(250))=>(),
+        }
+    }
+}
 pub(super) async fn run(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
     let target = match &t.work {
         Work::Download(p) => format!("local:{}", p.display()).to_lowercase(),
@@ -453,9 +519,9 @@ pub(super) async fn run(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
     };
     let _lease = Lease::claim(target)?;
     if t.work == Work::Edit {
-        return edit(s, t, sink).await;
+        return edit(s, t, sink, open_text).await;
     }
-    let _slot = SLOTS.acquire().await?;
+    let _slot = slot(t).await?;
     t.check()?;
     match &t.work {
         Work::Upload(path) => upload(s, t, sink, path).await,

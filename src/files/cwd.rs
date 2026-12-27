@@ -6,13 +6,14 @@ pub(super) struct Tracker {
 }
 impl Tracker {
     pub fn feed(&mut self, bytes: &[u8]) -> Option<String> {
+        const PREFIX: &[u8] = b"\x1b]7;file://";
         let mut result = None;
         for &b in bytes {
             if self.buf.is_empty() && b != 27 {
                 continue;
             }
             if b == 7 || (b == b'\\' && self.buf.last() == Some(&27)) {
-                if let Some(raw) = self.buf.strip_prefix(b"\x1b]7;file://") {
+                if let Some(raw) = self.buf.strip_prefix(PREFIX) {
                     let raw = raw.strip_suffix(&[27]).unwrap_or(raw);
                     if let Some(i) = raw.iter().position(|&x| x == b'/')
                         && let Some(path) = decode(&raw[i..])
@@ -22,11 +23,11 @@ impl Tracker {
                 }
                 self.buf.clear();
             } else {
-                if self.buf.len() > 8192 || (b == 27 && !self.buf.starts_with(b"\x1b]7;file://")) {
+                if self.buf.len() > 8192 || (b == 27 && !self.buf.starts_with(PREFIX)) {
                     self.buf.clear();
                 }
                 self.buf.push(b);
-                if self.buf.len() <= 11 && !b"\x1b]7;file://".starts_with(&self.buf) {
+                if self.buf.len() <= PREFIX.len() && !PREFIX.starts_with(&self.buf) {
                     self.buf.clear();
                 }
             }

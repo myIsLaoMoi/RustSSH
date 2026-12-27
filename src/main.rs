@@ -283,7 +283,7 @@ impl App {
                 if jobs > 0 {
                     ui.colored_label(
                         RED,
-                        format!("还有 {jobs} 项传输或编辑任务。断开后将停止传输和自动回传。"),
+                        format!("还有 {jobs} 项传输或编辑任务。断开后将停止传输和自动回传。编辑副本保留在 %TEMP% 下的 RustSSH- 文件夹。"),
                     );
                 }
                 ui.label(format!("将中断 {n} 个会话，正在运行的命令可能停止。"));
@@ -322,6 +322,9 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if ui.available_width() < 760. {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                    }
                     let (logo, _) = ui.allocate_exact_size(vec2(30., 30.), egui::Sense::hover());
                     mark(ui.painter(), logo, BLUE, Color::WHITE);
                     ui.label(RichText::new("RustSSH").size(20.).strong().color(INK));
@@ -479,7 +482,11 @@ impl App {
                                     p.with_clip_rect(body.intersect(ui.clip_rect())).text(
                                         rect.left_center() + vec2(23., 0.),
                                         Align2::LEFT_CENTER,
-                                        &t.profile.name,
+                                        if t.session.as_ref().is_some_and(|s| s.files.pending()) {
+                                            format!("待确认 · {}", t.profile.name)
+                                        } else {
+                                            t.profile.name.clone()
+                                        },
                                         FontId::proportional(14.),
                                         fg,
                                     );

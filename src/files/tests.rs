@@ -96,7 +96,8 @@ async fn resume_in_both_directions() -> Result<()> {
     );
     s.write(part.as_str(), &bytes[..111111]).await?;
     run(&s, &job(remote, Work::Upload(path)), &sink).await?;
-    assert!(matches!(rx.recv().await,Some(Update::Progress(_,_,f)) if f>0.25));
+    assert!(matches!(rx.try_recv(),Ok(Update::Progress(_,msg,0.)) if msg.contains("校验")));
+    assert!(matches!(rx.try_recv(),Ok(Update::Progress(_,_,f)) if f>0.25));
     assert_eq!(s.read(remote).await?, bytes);
     assert!(lookup(&s, &part).await?.is_none());
     let dest = dir.path().join("输出.dat");
@@ -107,7 +108,8 @@ async fn resume_in_both_directions() -> Result<()> {
     fs::write(&part, &bytes[..222222]).await?;
     let (sink, mut rx) = events();
     run(&s, &job(remote, Work::Download(dest.clone())), &sink).await?;
-    assert!(matches!(rx.recv().await,Some(Update::Progress(_,_,f)) if f>0.5));
+    assert!(matches!(rx.try_recv(),Ok(Update::Progress(_,msg,0.)) if msg.contains("校验")));
+    assert!(matches!(rx.try_recv(),Ok(Update::Progress(_,_,f)) if f>0.5));
     assert_eq!(fs::read(dest).await?, bytes);
     assert!(!part.exists());
     Ok(())
@@ -158,5 +160,89 @@ async fn edit_keeps_mode_and_stops_on_conflict() -> Result<()> {
     assert_eq!(s.read("/hello.txt").await?, b"outside");
     s.write("/hello.txt", b"\0binary").await?;
     assert!(read_edit(&s, &t.remote).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_prefix_and_hard_links_are_rejected() -> Result<()> {
+    let s = server().await;
+    let (sink, _rx) = events();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("partial");
+    let mut data = vec![42; 150000];
+    s.write("/bytes", &data).await?;
+    data[70000] = 0;
+    fs::write(&path, &data).await?;
+    let mut file = open_partial(&path, false, 150000).await?;
+    let task = job("/bytes", Work::Download(path.clone()));
+    assert!(
+        check_part(&s, "/bytes", &mut file, 150000, &task, &sink)
+            .await
+            .is_err()
+    );
+    drop(file);
+    fs::hard_link(&path, dir.path().join("other")).await?;
+    assert!(open_partial(&path, false, 150000).await.is_err());
+    assert_eq!(fs::read(path).await?, data);
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_local_save_sync_and_stop() -> Result<()> {
+    let s = server().await;
+    let (sink, mut rx) = events();
+    let t = job("/hello.txt", Work::Edit);
+    let simulate = async {
+        let Some(Update::Synced(_, path)) = rx.recv().await else {
+            panic!("no local copy")
+        };
+        assert_eq!(fs::read(&path).await?, b"RustSSH demo\n");
+        fs::write(&path, b"saved locally").await?;
+        assert!(matches!(rx.recv().await, Some(Update::Progress(..))));
+        assert!(matches!(rx.recv().await, Some(Update::Synced(..))));
+        t.stop.store(true, Ordering::Relaxed);
+        Ok::<_, anyhow::Error>(path)
+    };
+    let (res, path) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(edit(&s, &t, &sink, |_| Ok(())), simulate)
+    })
+    .await?;
+    res?;
+    assert!(!path?.exists());
+    assert_eq!(s.read("/hello.txt").await?, b"saved locally");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_stream_retains_only_the_written_prefix() -> Result<()> {
+    let (sink, mut rx) = events();
+    let task = job("/cancel", Work::Upload("sample".into()));
+    let (mut sender, mut reader) = tokio::io::duplex(256);
+    let mut dst = Vec::new();
+    let drive = async {
+        assert!(matches!(rx.recv().await, Some(Update::Progress(..))));
+        sender.write_all(b"first").await?;
+        tokio::task::yield_now().await;
+        task.stop.store(true, Ordering::Relaxed);
+        sender.write_all(b"x").await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, sent) = tokio::join!(pump(&mut reader, &mut dst, 0, 1024, &task, &sink), drive);
+    sent?;
+    assert!(result.unwrap_err().to_string().contains("已取消"));
+    assert!(dst.starts_with(b"first") && dst.len() < 1024);
+    Ok(())
+}
+#[tokio::test]
+async fn empty_file_round_trip() -> Result<()> {
+    let s = server().await;
+    let (sink, _) = events();
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("empty.txt");
+    fs::write(&input, []).await?;
+    run(&s, &job("/empty", Work::Upload(input)), &sink).await?;
+    let out = dir.path().join("empty-2.txt");
+    run(&s, &job("/empty", Work::Download(out.clone())), &sink).await?;
+    assert_eq!(fs::metadata(out).await?.len(), 0);
     Ok(())
 }

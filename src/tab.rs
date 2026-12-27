@@ -80,6 +80,17 @@ impl Tab {
         }
     }
     pub fn end(&mut self, status: &'static str, err: Option<String>) {
+        let mut err = err;
+        if let Some(s) = &self.session {
+            let copies = s.files.recovery_paths();
+            if !copies.is_empty() {
+                err = Some(format!(
+                    "{}\n自动回传已停止，请检查本地副本：\n{}",
+                    err.as_deref().unwrap_or(status),
+                    copies.join("\n")
+                ));
+            }
+        }
         self.session = None;
         self.live = false;
         self.verify = None;
@@ -185,7 +196,11 @@ impl Tab {
             let m = dialog("error").show(ctx, |ui| {
                 ui.set_width(460.);
                 ui.label(RichText::new(self.profile.label()).color(RED).size(18.));
-                ui.label(error);
+                egui::ScrollArea::vertical()
+                    .max_height(230.)
+                    .show(ui, |ui| {
+                        ui.label(error);
+                    });
                 ui.add(primary("关闭")).clicked()
             });
             if m.inner || m.should_close() {

@@ -85,6 +85,7 @@ pub struct Panel {
     follow: bool,
     query: Option<std::time::Instant>,
     next_dir: Option<String>,
+    dropped: Vec<PathBuf>,
 }
 impl Panel {
     pub(super) fn new(
@@ -116,10 +117,22 @@ impl Panel {
             follow: false,
             query: None,
             next_dir: None,
+            dropped: Vec::new(),
         }
     }
     pub fn running(&self) -> usize {
         self.tasks.iter().filter(|j| !j.done).count()
+    }
+    pub fn recovery_paths(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .filter(|j| !j.done || j.failed)
+            .filter_map(|j| {
+                j.copy
+                    .as_ref()
+                    .map(|p| format!("{} → {}", j.task.remote, p.display()))
+            })
+            .collect()
     }
     pub fn pending(&self) -> bool {
         !self.sheets.is_empty()
@@ -159,8 +172,10 @@ impl Panel {
             && let Some(path) = self.tracker.feed(data)
         {
             self.query = None;
-            if path != self.dir {
+            if self.busy || path != self.dir {
                 self.next_dir = Some(path);
+            } else {
+                self.next_dir = None;
             }
         }
     }
@@ -192,6 +207,17 @@ impl Panel {
         self.show_tasks = true;
         self.visible = true;
         let _ = self.tx.send(Cmd::Job(task));
+    }
+    fn drop_files(&mut self, files: Vec<PathBuf>) {
+        self.visible = true;
+        if self.dir.is_empty() || self.busy {
+            self.dropped.extend(files);
+            if !self.busy {
+                self.refresh();
+            }
+        } else {
+            self.upload(self.dir.clone(), files);
+        }
     }
     fn upload(&mut self, dir: String, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
@@ -257,10 +283,20 @@ impl Panel {
                             self.path = dir.clone();
                             self.dir = dir;
                             self.entries = entries;
-                            self.selected
-                                .retain(|name| self.entries.iter().any(|e| &e.name == name));
+                            if !self.dropped.is_empty() {
+                                let paths = std::mem::take(&mut self.dropped);
+                                self.upload(self.dir.clone(), paths);
+                            }
+                            if !self.selected.is_empty() {
+                                let names: HashSet<_> =
+                                    self.entries.iter().map(|e| e.name.as_str()).collect();
+                                self.selected.retain(|name| names.contains(name.as_str()));
+                            }
                         }
-                        Err(e) => self.issue = format!("读取失败：{e:#}"),
+                        Err(e) => {
+                            self.dropped.clear();
+                            self.issue = format!("读取失败：{e:#}");
+                        }
                     }
                 }
                 Update::Changed(result) => {
@@ -338,7 +374,8 @@ impl Panel {
         }
     }
     fn row(&mut self, id: u64) -> Option<&mut Row> {
-        self.tasks.iter_mut().find(|j| j.task.id == id)
+        let i = self.tasks.binary_search_by_key(&id, |j| j.task.id).ok()?;
+        self.tasks.get_mut(i)
     }
     fn action(&mut self, ctx: &egui::Context, act: Act) {
         let names: Vec<_> = self
@@ -391,8 +428,110 @@ impl Panel {
                     ));
                 }
             }
-            Act::Remove | Act::Edit => self.sheets.push_back(Sheet::Confirm(act, names)),
+            Act::Edit if entry.is_none_or(|e| e.attr.is_symlink() || e.attr.is_dir()) => {
+                self.issue = "请选择一个普通文本文件".into();
+            }
+            Act::Remove | Act::Edit if !names.is_empty() => {
+                self.sheets.push_back(Sheet::Confirm(act, names))
+            }
+            Act::Remove | Act::Edit => (),
             Act::Copy => ctx.copy_text(names.join("\r\n")),
+        }
+    }
+    fn sheet_body(
+        ui: &mut Ui,
+        sheet: &mut Sheet,
+        dir_name: &str,
+        valid: &mut bool,
+        button: &mut &'static str,
+    ) {
+        match sheet {
+            Sheet::Input(act, old, value) => {
+                ui.heading(match act {
+                    Act::Folder => "新建文件夹",
+                    Act::Mode => "修改权限",
+                    Act::Rename => "重命名",
+                    _ => "新建文件",
+                });
+                ui.label(if old.is_empty() {
+                    dir_name
+                } else {
+                    old.as_str()
+                });
+                ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
+                *valid = if *act == Act::Mode {
+                    ui.label("使用三位或四位八进制权限，例如 644、755。");
+                    (3..=4).contains(&value.len())
+                        && value.bytes().all(|d| (b'0'..=b'7').contains(&d))
+                } else {
+                    valid_name(value)
+                };
+            }
+            Sheet::Upload(dir, paths) => {
+                ui.heading(format!("上传 {} 个文件？", paths.len()));
+                ui.label(format!("远程目录  {dir}"));
+                ScrollArea::vertical().max_height(148.).show(ui, |ui| {
+                    for p in paths.iter() {
+                        ui.label(p.display().to_string());
+                    }
+                });
+                ui.colored_label(QUIET, "同名文件会单独询问。中断后重新选择同一文件可续传。");
+                *button = "开始上传";
+            }
+            Sheet::Confirm(act, paths) => {
+                match act {
+                    Act::Remove => {
+                        ui.heading(format!("删除 {} 项？", paths.len()));
+                        ui.colored_label(
+                            RED,
+                            "将永久删除远端文件或空目录，无法撤销。非空目录会保留。",
+                        );
+                        *button = "确认删除";
+                    }
+                    Act::Edit => {
+                        ui.heading("使用系统默认文本编辑器？");
+                        ui.label("创建本地 .txt 明文副本。保存后自动替换远端文件，检测到远端内容变化时停止回传。");
+                        ui.label("替换可能改变所有者、硬链接或 ACL。请先备份重要文件。");
+                        ui.colored_label(
+                            QUIET,
+                            "仅限 8 MiB 内的普通文本。请在关闭编辑器后停止监听。",
+                        );
+                        *button = "编辑并同步";
+                    }
+                    Act::Cd | Act::Query => {
+                        ui.heading(if *act == Act::Cd {
+                            "切换终端目录？"
+                        } else {
+                            "读取终端当前目录？"
+                        });
+                        ui.label(
+                            "将向当前终端发送下方命令，请确认已回到空白的 POSIX Shell 提示符。",
+                        );
+                        let cmd = if *act == Act::Cd {
+                            cwd::cd(&paths[0]).unwrap_or_default()
+                        } else {
+                            cwd::QUERY.into()
+                        };
+                        ui.monospace(cmd.trim_end());
+                        *valid = !cmd.is_empty();
+                        *button = "发送命令";
+                    }
+                    _ => (),
+                }
+                if matches!(act, Act::Remove | Act::Edit) {
+                    ScrollArea::vertical().max_height(145.).show(ui, |ui| {
+                        for p in paths.iter() {
+                            ui.label(p);
+                        }
+                    });
+                }
+            }
+            Sheet::Overwrite(_, message, _) => {
+                ui.heading("目标文件已存在");
+                ui.colored_label(RED, message.as_str());
+                ui.label("完成后用临时文件替换目标，文件所有者或权限可能改变。取消将跳过此文件。");
+                *button = "确认覆盖";
+            }
         }
     }
     pub fn dialog(&mut self, ctx: &egui::Context) -> Vec<u8> {
@@ -401,62 +540,17 @@ impl Panel {
         };
         let mut valid = true;
         let mut button = "确定";
-        let modal=dialog("file-dialog").show(ctx,|ui|{
+        let modal = dialog("file-dialog").show(ctx, |ui| {
             ui.set_width(462.);
-            ui.colored_label(QUIET,&self.endpoint);
-            match sheet{
-                Sheet::Input(act,old,value)=>{
-                    ui.heading(match act{Act::Folder=>"新建文件夹",Act::Mode=>"修改权限",Act::Rename=>"重命名",_=>"新建文件"});
-                    ui.label(if old.is_empty(){&self.dir}else{old});
-                    ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
-                    valid=if *act==Act::Mode{
-                        ui.label("使用三位或四位八进制权限，例如 644、755。");
-                        (3..=4).contains(&value.len()) && value.bytes().all(|d|(b'0'..=b'7').contains(&d))
-                    }else{valid_name(value)};
-                }
-                Sheet::Upload(dir,paths)=>{
-                    ui.heading(format!("上传 {} 个文件？",paths.len()));
-                    ui.label(format!("远程目录  {dir}"));
-                    ScrollArea::vertical().max_height(148.).show(ui,|ui|for p in paths.iter(){ui.label(p.display().to_string());});
-                    ui.colored_label(QUIET,"同名文件会单独询问。中断后重新选择同一文件可续传。");
-                    button="开始上传";
-                }
-                Sheet::Confirm(act,paths)=>{
-                    match act{
-                        Act::Remove=>{
-                            ui.heading(format!("删除 {} 项？",paths.len()));
-                            ui.colored_label(RED,"将永久删除远端文件或空目录，无法撤销。非空目录会保留。");
-                            button="确认删除";
-                        }
-                        Act::Edit=>{
-                            ui.heading("使用系统默认文本编辑器？");
-                            ui.label("在本机创建 .txt 副本。保存后自动覆盖此远端文件，直到你在任务列表中停止监听。若远端内容变化则停止回传。");
-                            ui.colored_label(QUIET,"仅限 8 MiB 内的普通文本。请在关闭编辑器后停止监听。");
-                            button="编辑并同步";
-                        }
-                        Act::Cd|Act::Query=>{
-                            ui.heading(if *act==Act::Cd{"切换终端目录？"}else{"读取终端当前目录？"});
-                            ui.label("将向当前终端发送下方命令，请确认已回到空白的 POSIX Shell 提示符。");
-                            let cmd=if *act==Act::Cd{cwd::cd(&paths[0]).unwrap_or_default()}else{cwd::QUERY.into()};
-                            ui.monospace(cmd.trim_end());
-                            valid = !cmd.is_empty();
-                            button="发送命令";
-                        }
-                        _=>()
-                    }
-                    if matches!(act,Act::Remove|Act::Edit){
-                        ScrollArea::vertical().max_height(145.).show(ui,|ui|for p in paths.iter(){ui.label(p);});
-                    }
-                }
-                Sheet::Overwrite(_,message,_)=>{
-                    ui.heading("目标文件已存在");
-                    ui.colored_label(RED,message.as_str());
-                    ui.label("完成传输后替换目标。取消将跳过此文件。");
-                    button="确认覆盖";
-                }
-            }
+            ui.colored_label(QUIET, &self.endpoint);
+            Self::sheet_body(ui, sheet, &self.dir, &mut valid, &mut button);
             ui.add_space(8.);
-            ui.horizontal(|ui|(ui.button("  取消  ").clicked(),ui.add_enabled(valid,primary(button)).clicked())).inner
+            ui.horizontal(|ui| {
+                let cancel = ui.button("  取消  ").clicked();
+                let confirm = ui.add_enabled(valid, primary(button)).clicked();
+                (cancel, confirm)
+            })
+            .inner
         });
         let cancel = modal.should_close() || modal.inner.0;
         if cancel || modal.inner.1 {
@@ -509,8 +603,13 @@ impl Panel {
     fn queue(&mut self, ui: &mut Ui) {
         let mut retry = None;
         ui.horizontal(|ui| {
-            if ui.button("清除已完成").clicked() {
-                self.tasks.retain(|t| !t.done || t.failed);
+            if ui
+                .button("清理已结束")
+                .on_hover_text("保留编辑失败的副本记录")
+                .clicked()
+            {
+                self.tasks
+                    .retain(|t| !t.done || (t.failed && t.copy.is_some()));
             }
             if ui.button("取消全部传输").clicked() {
                 for j in &self.tasks {
@@ -574,10 +673,14 @@ impl Panel {
                             {
                                 j.task.stop.store(true, Ordering::Relaxed);
                             }
-                        } else if j.failed && ui.button("重试").clicked() {
+                        } else if j.failed
+                            && j.task.work != Work::Edit
+                            && ui.button("重试").clicked()
+                        {
                             retry = Some(j.task.clone());
                         }
-                        if let Some(path) = &j.copy
+                        if (!j.done || j.failed)
+                            && let Some(path) = &j.copy
                             && ui
                                 .button("路径")
                                 .on_hover_text("复制本地副本路径")
@@ -694,6 +797,8 @@ impl Panel {
                         }
                     }
                     if r.double_clicked() {
+                        self.selected.clear();
+                        self.selected.insert(e.name.clone());
                         *act = Some(if e.attr.is_dir() || e.attr.is_symlink() {
                             Act::Enter
                         } else {
@@ -735,28 +840,17 @@ impl Panel {
                     .collect::<Vec<_>>()
             });
             if !files.is_empty() {
-                self.visible = true;
-                self.upload(
-                    if self.dir.is_empty() {
-                        ".".into()
-                    } else {
-                        self.dir.clone()
-                    },
-                    files,
-                );
-                if self.dir.is_empty() && !self.busy {
-                    self.refresh();
-                }
+                self.drop_files(files);
             }
         }
         if !self.visible {
             return;
         }
-        let max = (ui.available_height() - 100.).max(180.);
+        let max = (ui.available_height() - 148.).max(175.);
         let mut act = None;
         egui::Panel::bottom(("sftp", id))
             .resizable(true)
-            .default_size(250.)
+            .default_size(250.0_f32.min(max))
             .size_range(165.0..=max)
             .frame(
                 Frame::NONE
@@ -835,7 +929,10 @@ impl Panel {
                             self.refresh();
                         }
                         ui.menu_button("目录联动", |ui| {
-                            ui.checkbox(&mut self.follow, "跟随终端 OSC 7");
+                            if ui.checkbox(&mut self.follow, "跟随终端 OSC 7").changed() {
+                                self.tracker = Default::default();
+                                self.next_dir = None;
+                            }
                             if ui.button("读取终端目录").clicked() {
                                 act = Some(Act::Query);
                                 ui.close();
@@ -904,5 +1001,28 @@ impl Panel {
     }
     pub(crate) fn download_demo(&mut self, path: PathBuf) {
         self.enqueue("/hello.txt".into(), Work::Download(path));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn first_drop_waits_for_full_path_and_discards_on_error() {
+        let (mut panel, mut pipe) = pair(Default::default(), "test".into());
+        panel.drop_files(vec!["one.txt".into()]);
+        assert!(matches!(pipe.rx.try_recv(),Ok(Cmd::List(p)) if p=="."));
+        assert!(panel.visible && !panel.pending());
+        pipe.sink
+            .send(Update::Listing(Err(anyhow::anyhow!("offline"))));
+        panel.poll();
+        assert!(!panel.pending() && panel.dropped.is_empty());
+        panel.drop_files(vec!["other.txt".into()]);
+        pipe.sink
+            .send(Update::Listing(Ok(("/home/demo".into(), vec![]))));
+        panel.poll();
+        assert!(
+            matches!(panel.sheets.pop_front(),Some(Sheet::Upload(dir,files)) if dir=="/home/demo" && files==[PathBuf::from("other.txt")])
+        );
     }
 }
