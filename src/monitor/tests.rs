@@ -9,7 +9,7 @@ pub(crate) fn demo(tick: u64, processes: bool) -> String {
     };
     let busy = 1000 + tick * 40 + (tick % 3) * 20;
     let idle = 3000 + tick * 200 - (busy - 1000);
-    let up = 1900000 + tick * 15000 + (tick % 4) * 10000;
+    let up = 1900000 + tick * 21000 + (tick % 4) * 4000;
     let down = 3200000 + tick * 50000 + (tick % 5) * 9000;
     let read = 400 + tick * 50;
     let write = 300 + tick * 100;
@@ -149,4 +149,46 @@ fn command_is_fixed_and_minimal() {
     assert!(!cmd.contains("ps -eo") && !cmd.contains('\r'));
     let extra = linux::command(true);
     assert!(extra.contains("rss=,comm=") && !extra.contains("args="));
+}
+
+#[test]
+fn resize_and_collapse_monitor() {
+    use egui::{Event, PointerButton, pos2, vec2};
+    let ctx = egui::Context::default();
+    let (mut p, _service) = pair(ctx.clone());
+    p.set_active(true);
+    p.toggle();
+    p.sample = Some(sample(2));
+    let frame = |p: &mut Panel, events: Vec<Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(1080., 700.))),
+            events,
+            ..Default::default()
+        };
+        let mut left = 0.;
+        ctx.run_ui(input, |ui| {
+            p.show(ui, 1);
+            left = ui.available_rect_before_wrap().left();
+            egui::CentralPanel::default().show(ui, |_| {});
+        })
+        .textures_delta
+        .clear();
+        left
+    };
+    frame(&mut p, vec![]);
+    let start = frame(&mut p, vec![]);
+    let edge = pos2(start - 1., 300.);
+    let wider = edge + vec2(80., 0.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(&mut p, vec![Event::PointerMoved(edge), button(edge, true)]);
+    frame(&mut p, vec![Event::PointerMoved(wider)]);
+    frame(&mut p, vec![button(wider, false)]);
+    assert!(frame(&mut p, vec![]) > start + 60.);
+    p.toggle();
+    assert!(frame(&mut p, vec![]) < 1.);
 }

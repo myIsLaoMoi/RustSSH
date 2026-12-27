@@ -14,7 +14,7 @@ cat /proc/uptime
 echo @load
 cat /proc/loadavg
 echo @cpu
-awk '/^cpu /{print} /^cpu[0-9]+ /{n++} END{print n+0}' /proc/stat
+awk '$1=="cpu"{print} $1~/^cpu[0-9]+$/{n++} END{print n+0}' /proc/stat
 echo @memory
 awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached):/{print $1,$2}' /proc/meminfo
 echo @network
@@ -230,7 +230,9 @@ pub(super) fn parse(data: &[u8]) -> Result<Sample> {
             "@system" => sample.os = clean(line.trim_matches('"')),
             "@time" => uptime = words.next().and_then(|s| s.parse::<f64>().ok()),
             "@load" => sample.load = loads(line),
-            "@cpu" if line.starts_with("cpu ") => sample.cpu = cpu(line),
+            "@cpu" if line.starts_with("cpu ") || line.starts_with("cpu\t") => {
+                sample.cpu = cpu(line)
+            }
             "@cpu" => sample.cores = line.parse().unwrap_or(0),
             "@memory" => {
                 let key = words.next();

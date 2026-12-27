@@ -52,7 +52,7 @@ fn chart(ui: &mut Ui, history: &VecDeque<Point>, series: &[Series], scale: f32) 
         let x = r.left() + r.width() * i as f32 / 4.;
         p.vline(x, r.y_range(), (1., Color32::from_rgb(225, 232, 242)));
     }
-    let dx = r.width() / (HISTORY - 1) as f32;
+    let dx = r.width() / (history.len().max(8) - 1) as f32;
     for &(color, get) in series {
         let mut last = None;
         for (i, item) in history.iter().rev().enumerate() {
@@ -116,9 +116,9 @@ impl Panel {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            ui.colored_label(GREEN, format!("↓ {}", rate(now.net, 0)));
+            ui.colored_label(GREEN, format!("收 ↓ {}", rate(now.net, 0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.colored_label(BLUE, format!("↑ {}", rate(now.net, 1)));
+                ui.colored_label(BLUE, format!("发 ↑ {}", rate(now.net, 1)));
             });
         })
         .response
@@ -152,7 +152,9 @@ impl Panel {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [ui.available_width() - 52., 18.],
-                    egui::Label::new(RichText::new(&m.path).color(INK)).truncate(),
+                    egui::Label::new(RichText::new(&m.path).color(INK))
+                        .halign(Align::LEFT)
+                        .truncate(),
                 )
                 .on_hover_text(format!("{} · {}", m.device, m.path));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -176,6 +178,7 @@ impl Panel {
         }
     }
     fn process_list(&mut self, ui: &mut Ui) {
+        let compact = ui.available_height() < 118.;
         let mut order = self.order;
         ui.horizontal(|ui| {
             for (title, key) in [
@@ -195,15 +198,17 @@ impl Panel {
             ui.colored_label(QUIET, "未获得进程列表，请检查 ps 命令及权限。");
             return;
         }
-        detail(
-            ui,
-            format!(
-                "{} 个进程{} · CPU 为运行期平均值",
-                s.processes.len(),
-                if s.truncated { "（已截断）" } else { "" }
-            ),
-        );
-        ui.separator();
+        if !compact {
+            detail(
+                ui,
+                format!(
+                    "{} 个进程{} · CPU 为运行期平均值",
+                    s.processes.len(),
+                    if s.truncated { "（已截断）" } else { "" }
+                ),
+            );
+            ui.separator();
+        }
         let row = |ui: &mut Ui, item: Option<&linux::Process>, even: bool| {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
             let p = ui.painter_at(r);
@@ -211,12 +216,18 @@ impl Panel {
                 p.rect_filled(r, 3., LIGHT);
             }
             let (name, cpu, rss) = item.map_or_else(
-                || ("进程", "CPU %".into(), "内存".into()),
-                |p| (p.name.as_str(), format!("{:.1}", p.cpu), size(p.rss)),
+                || ("PID · 进程".to_owned(), "CPU %".into(), "内存".into()),
+                |p| {
+                    (
+                        format!("{}  {}", p.pid, p.name),
+                        format!("{:.1}", p.cpu),
+                        size(p.rss),
+                    )
+                },
             );
             let font = FontId::proportional(12.);
             let mut clip = r;
-            clip.max.x -= 106.;
+            clip.max.x -= 95.;
             p.with_clip_rect(clip.intersect(ui.clip_rect())).text(
                 r.left_center() + vec2(3., 0.),
                 egui::Align2::LEFT_CENTER,
@@ -224,7 +235,7 @@ impl Panel {
                 font.clone(),
                 INK,
             );
-            for (value, offset, color) in [(cpu, 56., BLUE), (rss, 3., QUIET)] {
+            for (value, offset, color) in [(cpu, 48., BLUE), (rss, 3., QUIET)] {
                 p.text(
                     r.right_center() - vec2(offset, 0.),
                     egui::Align2::RIGHT_CENTER,
@@ -243,8 +254,11 @@ impl Panel {
                 ));
             }
         };
-        row(ui, None, false);
+        if !compact {
+            row(ui, None, false);
+        }
         ScrollArea::vertical()
+            .min_scrolled_height(24.)
             .id_salt("proc")
             .auto_shrink([false, false])
             .show_rows(ui, 22., s.processes.len(), |ui, rows| {
@@ -286,10 +300,25 @@ impl Panel {
                                     .clicked()
                                 {
                                     self.interval = n;
+                                    self.custom = n;
                                     self.configure();
                                     ui.close();
                                 }
                             }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("自定义");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.custom)
+                                        .range(1..=60)
+                                        .suffix(" 秒"),
+                                );
+                                if ui.button("应用").clicked() {
+                                    self.interval = self.custom;
+                                    self.configure();
+                                    ui.close();
+                                }
+                            });
                         });
                     });
                 });
@@ -303,9 +332,19 @@ impl Panel {
                 });
                 ui.separator();
                 if let Some(error) = &self.error {
-                    ui.colored_label(RED, "监控已暂停");
-                    ui.label(error);
-                    if ui.button("重试").clicked() {
+                    let retry = ui
+                        .horizontal(|ui| {
+                            ui.colored_label(RED, "监控已暂停");
+                            ui.button("重试").clicked()
+                        })
+                        .inner;
+                    ScrollArea::vertical()
+                        .min_scrolled_height(24.)
+                        .id_salt("problem")
+                        .show(ui, |ui| {
+                            ui.label(error);
+                        });
+                    if retry {
                         self.configure();
                     }
                 } else if self.sample.is_none() {
@@ -321,6 +360,7 @@ impl Panel {
                     }
                 } else if let Some(s) = &self.sample {
                     ScrollArea::vertical()
+                        .min_scrolled_height(24.)
                         .id_salt("metrics")
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.overview(ui, s));
