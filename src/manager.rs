@@ -5,7 +5,6 @@ use crate::{
 use anyhow::{Result, ensure};
 use eframe::egui::{
     self, Align, Button, Frame, Key, Layout, Margin, RichText, ScrollArea, TextEdit, Ui,
-
 };
 use zeroize::Zeroizing;
 

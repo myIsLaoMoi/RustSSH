@@ -69,6 +69,7 @@ impl Form {
             return Err("请输入密码");
         }
         Ok(Login {
+            key: None,
             host: host.to_owned(),
             user: user.to_owned(),
             port,
@@ -84,6 +85,7 @@ struct Verify {
 }
 
 struct App {
+    runtime: tokio::runtime::Runtime,
     form: Form,
     editing: bool,
     verify: Option<Verify>,
@@ -98,6 +100,7 @@ struct App {
 impl App {
     fn new() -> Self {
         Self {
+            runtime: tokio::runtime::Runtime::new().unwrap(),
             form: Form {
                 port: "22".into(),
                 ..Form::default()
@@ -143,10 +146,12 @@ impl App {
         self.label = format!("{}@{}:{}", login.user, login.host, login.port);
         self.terminal = Terminal::new(self.terminal.size);
         self.status = "正在连接".into();
-        match Session::start(login, self.terminal.size, ctx.clone()) {
-            Ok(s) => self.session = Some(s),
-            Err(e) => self.end("启动失败", Some(e.to_string())),
-        }
+        self.session = Some(Session::start(
+            self.runtime.handle(),
+            login,
+            self.terminal.size,
+            ctx.clone(),
+        ));
     }
     fn send(&mut self, bytes: Vec<u8>) {
         if bytes.is_empty() {
@@ -174,6 +179,7 @@ impl App {
                     });
                     self.status = "等待确认指纹".into();
                 }
+                Ok(Event::Unlock(_)) => self.end("未输入私钥口令", None),
                 Ok(Event::Ready) => {
                     self.live = true;
                     self.status = "已连接".into();

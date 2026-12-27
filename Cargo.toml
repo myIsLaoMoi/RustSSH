@@ -18,6 +18,7 @@ alacritty_terminal = { version = "0.26", default-features = false }
 zeroize = "1"
 russh = { version = "0.67.1", default-features = false, features = [
     "ring",
+    "key-encryption",
     "flate2",
     "cipher-aes-ctr",
     "cipher-aes-gcm",
@@ -27,7 +28,8 @@ russh = { version = "0.67.1", default-features = false, features = [
     "key-rsa",
     "kex-mlkem",
 ] }
-tokio = { version = "1.55.0", features = ["rt", "net", "sync", "time", "macros"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 
 [dev-dependencies]
 rand = "0.10"
+

@@ -14,10 +14,12 @@ pub struct Login {
     pub host: String,
     pub port: u16,
     pub user: String,
+    pub key: Option<String>,
     pub password: Zeroizing<String>,
 }
 
 pub enum Event {
+    Unlock(oneshot::Sender<Zeroizing<String>>),
     Verify {
         algorithm: String,
         fingerprint: String,
@@ -51,34 +53,32 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(login: Login, size: Size, ctx: egui::Context) -> Result<Self> {
+    pub fn start(
+        rt: &tokio::runtime::Handle,
+        login: Login,
+        size: Size,
+        ctx: egui::Context,
+    ) -> Self {
         let (tx, events) = mpsc::channel(64);
         let (input, rx) = mpsc::channel(64);
         let (size, sizes) = watch::channel(size);
         let (cancel, stop) = oneshot::channel();
         let sink = Events(tx, ctx);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        std::thread::Builder::new()
-            .name("ssh".into())
-            .spawn(move || {
-                rt.block_on(async {
-                    tokio::select! {
-                        biased;
-                        _ = stop => (),
-                        result = run(login, rx, sizes, &sink) => {
-                            let _ = sink.send(Event::Closed(result)).await;
-                        }
-                    }
-                });
-            })?;
-        Ok(Self {
+        rt.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop => (),
+                result = run(login, rx, sizes, &sink) => {
+                    let _ = sink.send(Event::Closed(result)).await;
+                }
+            }
+        });
+        Self {
             events,
             input,
             size,
             _cancel: cancel,
-        })
+        }
     }
 }
 
@@ -99,7 +99,11 @@ impl client::Handler for Handler {
         if self.0.send(prompt).await.is_err() {
             return Ok(false);
         }
-        Ok(decision.await.unwrap_or(false))
+        tokio::select! {
+            biased;
+            _ = self.0.0.closed() => Ok(false),
+            answer = decision => Ok(answer.unwrap_or(false)),
+        }
     }
 }
 
@@ -120,12 +124,51 @@ async fn accepted(ch: &mut Channel, events: &Events, name: &str) -> Result<()> {
     }
 }
 
+async fn load_key(
+    path: String,
+    secret: Zeroizing<String>,
+    events: &Events,
+) -> Result<russh::keys::PrivateKey> {
+    use russh::keys::{Error, decode_secret_key};
+    let mut text =
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(path).map(Zeroizing::new))
+            .await?
+            .context("无法读取私钥文件")?;
+    let mut pass = secret;
+    loop {
+        let ask = pass.is_empty();
+        let (source, result) = tokio::task::spawn_blocking(move || {
+            let key = decode_secret_key(&text, (!ask).then_some(pass.as_str()));
+            (text, key)
+        })
+        .await?;
+        match result {
+            Err(Error::KeyIsEncrypted) if ask => {
+                let (tx, rx) = oneshot::channel();
+                events.send(Event::Unlock(tx)).await?;
+                pass = rx.await.context("已取消输入私钥口令")?;
+                text = source;
+            }
+            other => return other.context("私钥无法加载，请检查文件格式和私钥口令"),
+        }
+    }
+}
+
 async fn run(
     mut login: Login,
     mut input: mpsc::Receiver<Vec<u8>>,
     mut size: watch::Receiver<Size>,
     events: &Events,
 ) -> Result<()> {
+    if login.key.is_none() && login.password.is_empty() {
+        let (tx, rx) = oneshot::channel();
+        events.send(Event::Unlock(tx)).await?;
+        login.password = rx.await.context("已取消输入密码")?;
+    }
+    let key = match login.key.take() {
+        Some(path) => Some(load_key(path, std::mem::take(&mut login.password), events).await?),
+        None => None,
+    };
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(30));
     let tcp = timeout(
@@ -144,10 +187,20 @@ async fn run(
     .context("SSH 握手或指纹确认超时")?
     .context("SSH 握手失败")?;
     let mut channel = timeout(Duration::from_secs(20), async {
-        let password = std::mem::take(&mut *login.password);
-        let auth = session.authenticate_password(login.user, password).await?;
+        let auth = if let Some(key) = key {
+            let hash = session.best_supported_rsa_hash().await?.flatten();
+            session
+                .authenticate_publickey(
+                    login.user,
+                    russh::keys::key::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await?
+        } else {
+            let password = std::mem::take(&mut *login.password);
+            session.authenticate_password(login.user, password).await?
+        };
         if !auth.success() {
-            bail!("认证失败，请检查用户名、密码和服务器的密码登录设置")
+            bail!("认证失败，请检查用户名、密码或私钥，以及服务器的认证设置")
         }
         let mut ch = session.channel_open_session().await?;
         let (cols, rows) = *size.borrow_and_update();
