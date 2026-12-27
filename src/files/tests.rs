@@ -197,7 +197,13 @@ async fn watch_local_save_sync_and_stop() -> Result<()> {
             panic!("no local copy")
         };
         assert_eq!(fs::read(&path).await?, b"RustSSH demo\n");
+        let before = std::fs::metadata(&path)?.modified()?;
         fs::write(&path, b"saved locally").await?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(before)?;
+        assert_eq!(std::fs::metadata(&path)?.modified()?, before);
         assert!(matches!(rx.recv().await, Some(Update::Progress(..))));
         assert!(matches!(rx.recv().await, Some(Update::Synced(..))));
         t.stop.store(true, Ordering::Relaxed);

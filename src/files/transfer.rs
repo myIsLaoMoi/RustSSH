@@ -451,6 +451,9 @@ async fn edit(
     // Keep a recoverable copy across network loss, program exit or conflicting saves.
     let dir = dir.keep();
     sink.send(Update::Synced(t.id, path.clone()));
+    // Editors can preserve modification times. Periodically compare the
+    // bounded local copy even if metadata has not changed.
+    let mut checked = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(650)).await;
         let info = local_info(&path).await?;
@@ -466,7 +469,7 @@ async fn edit(
             last = None;
             continue;
         }
-        if info == last {
+        if info == last && checked.elapsed() < Duration::from_secs(3) {
             continue;
         }
         ensure!(
@@ -498,6 +501,7 @@ async fn edit(
             saved = next;
             sink.send(Update::Synced(t.id, path.clone()));
         }
+        checked = Instant::now();
         last = info;
     }
 }
