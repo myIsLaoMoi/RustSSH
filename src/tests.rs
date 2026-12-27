@@ -13,26 +13,9 @@ use std::{
 };
 use tokio::{net::TcpListener, time::timeout};
 
-#[test]
-fn form_validation_and_password_transfer() {
-    let mut f = Form {
-        host: " example.org ".into(),
-        port: "0".into(),
-        user: " user ".into(),
-        password: Zeroizing::new("test".into()),
-        ..Default::default()
-    };
-    assert!(f.login().is_err());
-    f.port = "65536".into();
-    assert!(f.login().is_err());
-    f.port = "22".into();
-    let l = f.login().unwrap();
-    assert_eq!((l.host.as_str(), l.user.as_str()), ("example.org", "user"));
-    assert!(f.password.is_empty());
-}
-
 // An ephemeral server bound only to loopback, with no OS accounts or command execution.
 struct Echo {
+    flexible_size: bool,
     allowed: Option<russh::keys::PublicKey>,
     attempted: Arc<AtomicBool>,
     deny_shell: bool,
@@ -85,7 +68,7 @@ impl server::Handler for Echo {
         _: &[(Pty, u32)],
         s: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if (term, w, h) == ("xterm-256color", 100, 30) {
+        if term == "xterm-256color" && (self.flexible_size || (w, h) == (100, 30)) {
             s.channel_success(id)
         } else {
             s.channel_failure(id)
@@ -156,6 +139,7 @@ async fn fixture_with_key(
     cfg.keys.push(key);
     let auth = Arc::new(AtomicBool::new(false));
     let handler = Echo {
+        flexible_size: false,
         allowed: keyfile.as_ref().map(|k| k.1.clone()),
         attempted: auth.clone(),
         deny_shell,
@@ -242,45 +226,6 @@ async fn login_resize_echo_and_remote_exit() {
     assert!(matches!(next(&mut f.client).await, Event::Closed(Ok(()))));
 }
 
-#[test]
-fn login_dialog_keyboard_navigation_and_cancel() {
-    let ctx = egui::Context::default();
-    let mut app = App::new();
-    app.open(false);
-    let frame = |app: &mut App, events| {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 620.))),
-            events,
-            ..Default::default()
-        };
-        ctx.run_ui(input, |ui| app.dialogs(ui.ctx()))
-            .textures_delta
-            .clear();
-    };
-    let key = |key| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    };
-    frame(&mut app, vec![]);
-    frame(&mut app, vec![]);
-    frame(&mut app, vec![egui::Event::Text("localhost".into())]);
-    assert_eq!(app.form.host, "localhost");
-    frame(&mut app, vec![key(Key::Tab)]);
-    frame(&mut app, vec![]);
-    assert_eq!(
-        ctx.memory(|m| m.focused()),
-        Some(egui::Id::unique(("login", "端口")))
-    );
-    *app.form.password = "fixture".into();
-    frame(&mut app, vec![key(Key::Escape)]);
-    assert!(!app.editing);
-    assert!(app.form.password.is_empty());
-    assert!(app.session.is_none());
-}
-
 #[tokio::test]
 async fn plain_and_encrypted_openssh_keys() {
     let dir = storage::tests::Temp::new();
@@ -308,4 +253,170 @@ async fn plain_and_encrypted_openssh_keys() {
         assert!(matches!(next(&mut f.client).await, Event::Ready));
         assert!(f.auth.load(Ordering::SeqCst));
     }
+}
+
+fn loopback(
+    rt: &tokio::runtime::Runtime,
+    store: &mut Store,
+    pin: bool,
+) -> (storage::Profile, Arc<AtomicBool>) {
+    let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let mut p = storage::Profile {
+        host: "127.0.0.1".into(),
+        name: "本机回显".into(),
+        user: "guest".into(),
+        folder: "本地/演示".into(),
+        favorite: true,
+        port,
+        ..Default::default()
+    };
+    p.protect("fixture").unwrap();
+    let p = store.update(|c| c.save(p)).unwrap();
+    if pin {
+        store
+            .check(
+                &p.endpoint(),
+                &key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+                true,
+            )
+            .unwrap();
+    }
+    let mut cfg = server::Config::default();
+    cfg.keys.push(key);
+    let cfg = Arc::new(cfg);
+    let auth = Arc::new(AtomicBool::new(false));
+    let attempted = auth.clone();
+    rt.spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let handler = Echo {
+                flexible_size: true,
+                allowed: None,
+                attempted: attempted.clone(),
+                deny_shell: false,
+            };
+            let cfg = cfg.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(cfg, stream, handler).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    (p, auth)
+}
+
+fn wait_for(app: &mut App, ctx: &egui::Context, ready: impl Fn(&App) -> bool) {
+    for _ in 0..500 {
+        for t in &mut app.tabs {
+            t.poll(ctx, &mut app.store, 65536);
+        }
+        if ready(app) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "sessions timed out: {:?}",
+        app.tabs.iter().map(|t| t.status).collect::<Vec<_>>()
+    )
+}
+
+#[test]
+fn changed_key_blocks_automatic_login() {
+    let dir = storage::tests::Temp::new();
+    let mut app = App::new(dir.open()).unwrap();
+    let ctx = egui::Context::default();
+    let (profile, attempted) = loopback(&app.rt, &mut app.store, false);
+    app.store
+        .check(&profile.endpoint(), "SHA256:other", true)
+        .unwrap();
+    app.start(
+        &ctx,
+        Request {
+            profile,
+            secret: Default::default(),
+        },
+        None,
+    );
+    wait_for(&mut app, &ctx, |a| a.tabs[0].session.is_none());
+    assert_eq!(app.tabs[0].status, "指纹验证失败");
+    assert!(!attempted.load(Ordering::SeqCst));
+    assert!(app.store.catalog.recent.is_empty());
+}
+#[test]
+fn independent_tabs_shortcuts_and_confirmation() {
+    let dir = storage::tests::Temp::new();
+    let mut app = App::new(dir.open()).unwrap();
+    app.manager.visible = false;
+    let ctx = egui::Context::default();
+    for _ in 0..2 {
+        let (profile, _) = loopback(&app.rt, &mut app.store, true);
+        app.start(
+            &ctx,
+            Request {
+                profile,
+                secret: Default::default(),
+            },
+            None,
+        );
+    }
+    wait_for(&mut app, &ctx, |a| a.tabs.iter().all(|t| t.live));
+    let key = |app: &mut App, key, modifiers| {
+        let events = vec![egui::Event::Key {
+            key,
+            pressed: true,
+            physical_key: None,
+            repeat: false,
+            modifiers,
+        }];
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1080., 700.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.frame(ui)).textures_delta.clear();
+    };
+    use egui::Modifiers as M;
+    key(&mut app, Key::D, M::CTRL | M::SHIFT);
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs.len() == 3 && a.tabs.iter().all(|t| t.live)
+    });
+    assert_eq!(app.store.catalog.recent.len(), 2);
+    key(&mut app, Key::Tab, M::CTRL);
+    assert_eq!(app.active, 1);
+    key(&mut app, Key::Tab, M::CTRL | M::SHIFT);
+    assert_eq!(app.active, 3);
+    key(&mut app, Key::Num2, M::ALT);
+    assert_eq!(app.active, 2);
+    app.perform(&ctx, Action::Move(3, 1));
+    assert_eq!(app.tabs[0].id, 3);
+    key(&mut app, Key::W, M::CTRL | M::SHIFT);
+    assert!(app.closing.take().is_some());
+    assert_eq!(app.tabs.len(), 3);
+    app.perform(&ctx, Action::Close(Close::Others(1)));
+    let confirm = app.closing.take().unwrap();
+    app.close(&ctx, confirm);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.tabs.len(), 1);
+    app.tabs[0].send(b"exit\r".to_vec());
+    wait_for(&mut app, &ctx, |a| a.tabs[0].session.is_none());
+    assert_eq!(app.tabs[0].status, "远程会话已结束");
+}
+
+// Manual release benchmark. A separate process keeps the server's memory out of the client.
+#[test]
+#[ignore = "Windows desktop benchmark, run with --ignored --nocapture after cargo build --release"]
+fn desktop_benchmark() {
+    let dir = storage::tests::Temp::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut store = Store::open(dir.0.join("data")).unwrap();
+    loopback(&rt, &mut store, true);
+    drop(store);
+    let exe = dir.0.join("RustSSH-bench.exe");
+    std::fs::copy("target/release/rustssh.exe", &exe).unwrap();
+    let mut app = std::process::Command::new(exe).spawn().unwrap();
+    println!("benchmark PID {}", app.id());
+    assert!(app.wait().unwrap().success());
 }

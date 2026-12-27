@@ -283,6 +283,11 @@ impl Manager {
             _ => String::new(),
         }
     }
+    pub fn begin_new(&mut self) {
+        if self.editor.is_none() && self.folder.is_none() && self.deleting.is_none() {
+            self.new_profile();
+        }
+    }
     pub fn new_profile(&mut self) {
         self.editor = Some(Editor::new(Profile {
             port: 22,
@@ -490,24 +495,30 @@ impl Manager {
                             .max_height(h - 16.)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.selectable_value(&mut self.view, View::All, "全部连接");
-                                ui.selectable_value(&mut self.view, View::Favorites, "★  收藏夹");
-                                ui.selectable_value(&mut self.view, View::Recent, "最近连接");
-                                ui.separator();
-                                ui.colored_label(QUIET, "文件夹");
-                                for f in &store.catalog.folders {
-                                    let depth = f.matches('/').count();
-                                    let name = f.rsplit('/').next().unwrap();
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(depth as f32 * 12.);
-                                        ui.selectable_value(
-                                            &mut self.view,
-                                            View::Folder(f.clone()),
-                                            format!("▸ {name}"),
-                                        )
-                                        .on_hover_text(f);
-                                    });
-                                }
+                                ui.vertical(|ui| {
+                                    ui.selectable_value(&mut self.view, View::All, "全部连接");
+                                    ui.selectable_value(
+                                        &mut self.view,
+                                        View::Favorites,
+                                        "★  收藏夹",
+                                    );
+                                    ui.selectable_value(&mut self.view, View::Recent, "最近连接");
+                                    ui.separator();
+                                    ui.colored_label(QUIET, "文件夹");
+                                    for f in &store.catalog.folders {
+                                        let depth = f.matches('/').count();
+                                        let name = f.rsplit('/').next().unwrap();
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(depth as f32 * 12.);
+                                            ui.selectable_value(
+                                                &mut self.view,
+                                                View::Folder(f.clone()),
+                                                format!("▸ {name}"),
+                                            )
+                                            .on_hover_text(f);
+                                        });
+                                    }
+                                })
                             });
                     });
                 ui.vertical(|ui| {
@@ -688,4 +699,50 @@ mod tests {
         c.record(&p);
         assert_eq!(m.list(&c).len(), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn editor_keyboard_navigation_and_cancel() {
+    let dir = crate::storage::tests::Temp::new();
+    let mut store = dir.open();
+    let mut manager = Manager::default();
+    manager.new_profile();
+    let ctx = egui::Context::default();
+    let mut frame = |m: &mut Manager, events| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900., 620.),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            m.show(ui.ctx(), &mut store);
+        })
+        .textures_delta
+        .clear();
+    };
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut manager, vec![]);
+    frame(&mut manager, vec![]);
+    frame(&mut manager, vec![egui::Event::Text("localhost".into())]);
+    assert_eq!(manager.editor.as_ref().unwrap().p.host, "localhost");
+    frame(&mut manager, vec![key(Key::Tab)]);
+    frame(&mut manager, vec![]);
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(egui::Id::unique(("edit", "端口")))
+    );
+    *manager.editor.as_mut().unwrap().secret = "fixture".into();
+    frame(&mut manager, vec![key(Key::Escape)]);
+    assert!(!manager.active());
+    assert!(store.catalog.profiles.is_empty());
 }

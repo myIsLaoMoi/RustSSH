@@ -1,0 +1,241 @@
+use super::*;
+use manager::Request;
+use storage::{Profile, Store};
+
+struct Verify {
+    algorithm: String,
+    fingerprint: String,
+    answer: oneshot::Sender<bool>,
+}
+struct Prompt {
+    reply: oneshot::Sender<Zeroizing<String>>,
+    secret: Zeroizing<String>,
+    focus: bool,
+}
+pub struct Tab {
+    pub id: u64,
+    pub profile: Profile,
+    pub session: Option<Session>,
+    pub terminal: Terminal,
+    pub live: bool,
+    pub status: &'static str,
+    error: Option<String>,
+    verify: Option<Verify>,
+    prompt: Option<Prompt>,
+}
+impl Tab {
+    pub fn start(
+        id: u64,
+        req: Request,
+        size: ssh::Size,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+    ) -> Self {
+        let Request {
+            mut profile,
+            mut secret,
+        } = req;
+        let mut error = None;
+        if profile.encrypted.is_some() && profile.key.is_none() && secret.is_empty() {
+            match profile.password() {
+                Ok(s) => secret = s,
+                Err(e) => error = Some(e.to_string()),
+            }
+        }
+        profile.encrypted = None;
+        let login = Login {
+            host: profile.host.clone(),
+            port: profile.port,
+            user: profile.user.clone(),
+            key: profile.key.clone(),
+            password: secret,
+        };
+        Self {
+            id,
+            profile,
+            terminal: Terminal::new(size),
+            session: Some(Session::start(rt, login, size, ctx.clone())),
+            live: false,
+            status: "正在连接",
+            error,
+            verify: None,
+            prompt: None,
+        }
+    }
+    pub fn pending(&self) -> bool {
+        self.error.is_some() || self.verify.is_some() || self.prompt.is_some()
+    }
+    pub fn dot(&self) -> Color {
+        if self.live {
+            Color::from_rgb(31, 174, 121)
+        } else if self.session.is_some() {
+            Color::from_rgb(221, 155, 47)
+        } else if self.error.is_some() {
+            RED
+        } else {
+            Color::from_rgb(139, 155, 175)
+        }
+    }
+    pub fn end(&mut self, status: &'static str, err: Option<String>) {
+        self.session = None;
+        self.live = false;
+        self.verify = None;
+        self.prompt = None;
+        self.status = status;
+        self.error = err;
+    }
+    pub fn send(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty()
+            && let Some(s) = &self.session
+            && (bytes.len() > 1024 * 1024 || s.input.try_send(bytes).is_err())
+        {
+            self.error = Some("本次输入未发送，请检查连接并分段输入（每次不超过 1 MiB）。".into());
+        }
+    }
+    fn check(&mut self, store: &Store, v: Verify, approve: bool) {
+        match store.check(&self.profile.endpoint(), &v.fingerprint, approve) {
+            Ok(true) => {
+                if v.answer.send(true).is_ok() {
+                    self.status = "正在认证";
+                }
+            }
+            Ok(false) => {
+                self.verify = Some(v);
+                self.status = "等待确认指纹";
+            }
+            Err(e) => self.end("指纹验证失败", Some(format!("{e:#}"))),
+        }
+    }
+    pub fn poll(&mut self, ctx: &egui::Context, store: &mut Store, mut budget: usize) {
+        while let Some(s) = &mut self.session {
+            match s.events.try_recv() {
+                Ok(Event::Unlock(reply)) => {
+                    self.prompt = Some(Prompt {
+                        reply,
+                        secret: Default::default(),
+                        focus: true,
+                    });
+                    self.status = "等待输入凭据";
+                }
+                Ok(Event::Verify {
+                    algorithm,
+                    fingerprint,
+                    answer,
+                }) => self.check(
+                    store,
+                    Verify {
+                        algorithm,
+                        fingerprint,
+                        answer,
+                    },
+                    false,
+                ),
+                Ok(Event::Ready) => {
+                    self.live = true;
+                    self.status = "已连接";
+                    if self.profile.id != 0
+                        && let Err(e) = store.update(|c| {
+                            c.record(&self.profile);
+                            Ok(())
+                        })
+                    {
+                        self.error = Some(format!("无法更新最近连接记录\n{e}"));
+                    }
+                }
+                Ok(Event::Data(bytes)) => {
+                    self.terminal.feed(&bytes);
+                    budget = budget.saturating_sub(bytes.len());
+                    if budget == 0 {
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+                Ok(Event::Closed(Ok(()))) => self.end("远程会话已结束", None),
+                Ok(Event::Closed(Err(e))) => self.end("连接失败", Some(format!("{e:#}"))),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.end("连接中断", Some("网络任务已退出".into()))
+                }
+            }
+        }
+        let bytes = self.terminal.replies(ctx);
+        self.send(bytes);
+    }
+    pub fn dialogs(&mut self, ctx: &egui::Context, store: &Store) {
+        if let Some(error) = &self.error {
+            let m = dialog("error").show(ctx, |ui| {
+                ui.set_width(460.);
+                ui.label(RichText::new(self.profile.label()).color(RED).size(18.));
+                ui.label(error);
+                ui.add(primary("关闭")).clicked()
+            });
+            if m.inner || m.should_close() {
+                self.error = None;
+            }
+        } else if let Some(p) = &mut self.prompt {
+            let key = self.profile.key.is_some();
+            let m = dialog("unlock").show(ctx, |ui| {
+                ui.set_width(350.);
+                ui.heading(if key {
+                    "输入私钥口令"
+                } else {
+                    "输入登录密码"
+                });
+                ui.label(self.profile.label());
+                manager::secret_input(ui, &mut p.secret, "仅本次使用", p.focus);
+                p.focus = false;
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("取消").clicked();
+                    let ok = ui
+                        .add_enabled(!p.secret.is_empty(), primary("连接"))
+                        .clicked()
+                        || ctx.input(|i| i.key_pressed(Key::Enter));
+                    (cancel, ok && !p.secret.is_empty())
+                })
+                .inner
+            });
+            if m.should_close() || m.inner.0 {
+                manager::clear_secret(ctx);
+                self.end("已取消连接", None);
+            } else if m.inner.1 {
+                manager::clear_secret(ctx);
+                let p = self.prompt.take().unwrap();
+                let _ = p.reply.send(p.secret);
+                self.status = "正在连接";
+            }
+        } else if let Some(v) = &self.verify {
+            let m = dialog("verify").show(ctx, |ui| {
+                ui.set_width(480.);
+                ui.label(
+                    RichText::new("首次连接，请核对服务器指纹")
+                        .strong()
+                        .size(20.)
+                        .color(INK),
+                );
+                ui.label(self.profile.label());
+                ui.label(&v.algorithm);
+                Frame::NONE
+                    .inner_margin(10)
+                    .corner_radius(4)
+                    .fill(LIGHT)
+                    .show(ui, |ui| {
+                        ui.monospace(&v.fingerprint);
+                    });
+                ui.label("请通过可信渠道核对 SHA256 指纹。确认后保存到本机，后续连接自动校验。");
+                ui.horizontal(|ui| {
+                    (
+                        ui.button("  拒绝  ").clicked(),
+                        ui.add(primary("信任并保存")).clicked(),
+                    )
+                })
+                .inner
+            });
+            if m.inner.0 || m.should_close() {
+                self.end("已取消连接", None);
+            } else if m.inner.1 {
+                let v = self.verify.take().unwrap();
+                self.check(store, v, true);
+            }
+        }
+    }
+}
