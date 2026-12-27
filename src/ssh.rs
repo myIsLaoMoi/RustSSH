@@ -1,0 +1,188 @@
+use anyhow::{Context, Result, bail};
+use eframe::egui;
+use russh::{
+    ChannelMsg, Disconnect, client,
+    keys::{HashAlg, PublicKeyOrCertificate},
+};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+pub type Size = (u32, u32);
+pub struct Login {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: Zeroizing<String>,
+}
+
+pub enum Event {
+    Verify {
+        algorithm: String,
+        fingerprint: String,
+        answer: oneshot::Sender<bool>,
+    },
+    Ready,
+    Data(Vec<u8>),
+    Closed(Result<()>),
+}
+
+#[derive(Clone)]
+struct Events(mpsc::Sender<Event>, egui::Context);
+impl Events {
+    async fn send(&self, event: Event) -> Result<()> {
+        self.0
+            .send(event)
+            .await
+            .map_err(|_| anyhow::anyhow!("窗口已关闭"))?;
+        self.1.request_repaint();
+        Ok(())
+    }
+}
+
+// Each attempt owns its own queues. Dropping the session cancels even an
+// unfinished handshake and prevents events leaking into the next session.
+pub struct Session {
+    pub events: mpsc::Receiver<Event>,
+    pub input: mpsc::Sender<Vec<u8>>,
+    pub size: watch::Sender<Size>,
+    _cancel: oneshot::Sender<()>,
+}
+
+impl Session {
+    pub fn start(login: Login, size: Size, ctx: egui::Context) -> Result<Self> {
+        let (tx, events) = mpsc::channel(64);
+        let (input, rx) = mpsc::channel(64);
+        let (size, sizes) = watch::channel(size);
+        let (cancel, stop) = oneshot::channel();
+        let sink = Events(tx, ctx);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        std::thread::Builder::new()
+            .name("ssh".into())
+            .spawn(move || {
+                rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop => (),
+                        result = run(login, rx, sizes, &sink) => {
+                            let _ = sink.send(Event::Closed(result)).await;
+                        }
+                    }
+                });
+            })?;
+        Ok(Self {
+            events,
+            input,
+            size,
+            _cancel: cancel,
+        })
+    }
+}
+
+struct Handler(Events);
+impl client::Handler for Handler {
+    type Error = russh::Error;
+    async fn check_server_key(
+        &mut self,
+        host: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key = host.public_key();
+        let (answer, decision) = oneshot::channel();
+        let prompt = Event::Verify {
+            algorithm: key.algorithm().to_string(),
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            answer,
+        };
+        if self.0.send(prompt).await.is_err() {
+            return Ok(false);
+        }
+        Ok(decision.await.unwrap_or(false))
+    }
+}
+
+type Channel = russh::Channel<client::Msg>;
+async fn accepted(ch: &mut Channel, events: &Events, name: &str) -> Result<()> {
+    loop {
+        match ch.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                events.send(Event::Data(data.to_vec())).await?
+            }
+            Some(ChannelMsg::Failure) => bail!("服务器拒绝了 {name} 请求"),
+            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                bail!("服务器在启动 {name} 时关闭了连接")
+            }
+            _ => (),
+        }
+    }
+}
+
+async fn run(
+    mut login: Login,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    mut size: watch::Receiver<Size>,
+    events: &Events,
+) -> Result<()> {
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    let tcp = timeout(
+        Duration::from_secs(12),
+        tokio::net::TcpStream::connect((login.host.as_str(), login.port)),
+    )
+    .await
+    .context("连接超时")?
+    .context("无法连接主机")?;
+    tcp.set_nodelay(true)?;
+    let mut session = timeout(
+        Duration::from_secs(120),
+        client::connect_stream(Arc::new(config), tcp, Handler(events.clone())),
+    )
+    .await
+    .context("SSH 握手或指纹确认超时")?
+    .context("SSH 握手失败")?;
+    let mut channel = timeout(Duration::from_secs(20), async {
+        let password = std::mem::take(&mut *login.password);
+        let auth = session.authenticate_password(login.user, password).await?;
+        if !auth.success() {
+            bail!("认证失败，请检查用户名、密码和服务器的密码登录设置")
+        }
+        let mut ch = session.channel_open_session().await?;
+        let (cols, rows) = *size.borrow_and_update();
+        ch.request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .await?;
+        accepted(&mut ch, events, "PTY").await?;
+        ch.request_shell(true).await?;
+        accepted(&mut ch, events, "Shell").await?;
+        Ok::<_, anyhow::Error>(ch)
+    })
+    .await
+    .context("认证或终端启动超时")??;
+    events.send(Event::Ready).await?;
+    loop {
+        tokio::select! {
+            msg = channel.wait() => match msg {
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    events.send(Event::Data(data.to_vec())).await?;
+                }
+                Some(ChannelMsg::Eof | ChannelMsg::Close) => break,
+                Some(ChannelMsg::ExitSignal { .. }) => bail!("远程终端异常退出"),
+                None => bail!("SSH 连接已中断"),
+                _ => (),
+            },
+            data = input.recv() => match data {
+                Some(bytes) => channel.data_bytes(bytes).await.context("发送失败")?,
+                None => break,
+            },
+            changed = size.changed() => {
+                if changed.is_err() { break }
+                let (cols, rows) = *size.borrow_and_update();
+                channel.window_change(cols, rows, 0, 0).await?;
+            }
+        }
+    }
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    Ok(())
+}
