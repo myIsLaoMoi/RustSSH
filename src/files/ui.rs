@@ -1025,4 +1025,48 @@ mod tests {
             matches!(panel.sheets.pop_front(),Some(Sheet::Upload(dir,files)) if dir=="/home/demo" && files==[PathBuf::from("other.txt")])
         );
     }
+
+    #[test]
+    fn drag_resize_and_collapse_restore_space() {
+        use egui::{Event, PointerButton, pos2};
+        let ctx = egui::Context::default();
+        let (mut panel, _pipe) = pair(ctx.clone(), "test".into());
+        panel.visible = true;
+        let frame = |panel: &mut Panel, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1080., 700.))),
+                events,
+                ..Default::default()
+            };
+            let mut bottom = 0.;
+            ctx.run_ui(input, |ui| {
+                panel.show(ui, 1, true);
+                bottom = ui.available_rect_before_wrap().bottom();
+                egui::CentralPanel::default().show(ui, |_| {});
+            })
+            .textures_delta
+            .clear();
+            bottom
+        };
+        frame(&mut panel, vec![]);
+        let start = frame(&mut panel, vec![]);
+        let edge = pos2(300., start + 1.);
+        let up = edge - vec2(0., 86.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(
+            &mut panel,
+            vec![Event::PointerMoved(edge), button(edge, true)],
+        );
+        frame(&mut panel, vec![Event::PointerMoved(up)]);
+        frame(&mut panel, vec![button(up, false)]);
+        let after = frame(&mut panel, vec![]);
+        assert!(after < start - 65., "{start} -> {after}");
+        panel.toggle();
+        assert!(frame(&mut panel, vec![]) > start + 100.);
+    }
 }
