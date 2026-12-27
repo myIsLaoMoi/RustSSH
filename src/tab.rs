@@ -125,6 +125,8 @@ impl Tab {
         if let Some(s) = &mut self.session {
             s.set_visible(active);
             s.files.poll();
+            s.monitor.set_active(active);
+            s.monitor.poll();
         }
         while let Some(s) = &mut self.session {
             match s.events.try_recv() {

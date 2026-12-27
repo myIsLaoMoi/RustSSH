@@ -62,6 +62,7 @@ impl Events {
 // unfinished handshake and prevents events leaking into the next session.
 pub struct Session {
     pub files: crate::files::Panel,
+    pub monitor: crate::monitor::Panel,
     pub events: mpsc::Receiver<Event>,
     pub input: mpsc::Sender<Vec<u8>>,
     pub size: watch::Sender<Size>,
@@ -84,6 +85,7 @@ impl Session {
         let (size, sizes) = watch::channel(size);
         let (cancel, stop) = oneshot::channel();
         let visible = Arc::new(AtomicBool::new(true));
+        let (monitor, sampler) = crate::monitor::pair(ctx.clone());
         let (files, pipe) = crate::files::pair(
             ctx.clone(),
             format!("{}@[{}]:{}", login.user, login.host, login.port),
@@ -97,13 +99,14 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = stop => (),
-                result = run(login, rx, sizes, &sink,pipe) => {
+                result = run(login, rx, sizes, &sink, pipe, sampler) => {
                     let _ = sink.send(Event::Closed(result)).await;
                 }
             }
         });
         Self {
             files,
+            monitor,
             events,
             input,
             size,
@@ -191,6 +194,7 @@ async fn run(
     mut size: watch::Receiver<Size>,
     events: &Events,
     pipe: crate::files::Pipe,
+    sampler: crate::monitor::Service,
 ) -> Result<()> {
     if login.key.is_none() && login.password.is_empty() {
         let (tx, rx) = oneshot::channel();
@@ -247,10 +251,12 @@ async fn run(
     .context("认证或终端启动超时")??;
     events.send(Event::Ready).await?;
     let service = pipe.serve(&session);
-    tokio::pin!(service);
+    let monitor = sampler.serve(&session);
+    tokio::pin!(service, monitor);
     loop {
         tokio::select! {
             _ = &mut service => break,
+            _ = &mut monitor => break,
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                     events.send(Event::Data(data.to_vec())).await?;

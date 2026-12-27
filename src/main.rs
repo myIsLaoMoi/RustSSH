@@ -2,6 +2,7 @@
 
 mod files;
 mod manager;
+mod monitor;
 mod ssh;
 mod storage;
 mod tab;
@@ -65,6 +66,7 @@ enum Action {
     New,
     Manager,
     Files,
+    Monitor,
     Select(u64),
     Duplicate(u64),
     Retry(u64),
@@ -148,11 +150,15 @@ impl App {
     fn perform(&mut self, ctx: &egui::Context, a: Action) {
         match a {
             Action::New => self.manager.new_profile(),
-            Action::Files => {
+            Action::Files | Action::Monitor => {
                 if let Some(i) = self.index(self.active)
                     && let Some(s) = &mut self.tabs[i].session
                 {
-                    s.files.toggle();
+                    if matches!(a, Action::Monitor) {
+                        s.monitor.toggle();
+                    } else {
+                        s.files.toggle();
+                    }
                 }
             }
             Action::Manager => self.manager.visible = true,
@@ -342,12 +348,21 @@ impl App {
                     if let Some(t) = current
                         && t.live
                         && let Some(s) = &t.session
-                        && ui
+                    {
+                        if ui
                             .selectable_label(s.files.visible, "远程文件")
                             .on_hover_text("展开或收起 SFTP 面板")
                             .clicked()
-                    {
-                        action = Some(Action::Files);
+                        {
+                            action = Some(Action::Files);
+                        }
+                        if ui
+                            .selectable_label(s.monitor.visible, "系统监控")
+                            .on_hover_text("使用独立 SSH 通道读取 Linux 资源用量")
+                            .clicked()
+                        {
+                            action = Some(Action::Monitor);
+                        }
                     }
                     if current.is_some() {
                         if ui
@@ -647,12 +662,24 @@ impl App {
             }
         }
         self.panels(ui);
+        for tab in &mut self.tabs {
+            if let Some(s) = &mut tab.session {
+                s.monitor.set_active(tab.id == self.active);
+            }
+        }
         let allow = !self.blocked() && !egui::Popup::is_any_open(&ctx);
         if let Some(i) = self.index(self.active)
             && self.tabs[i].live
             && let Some(s) = &mut self.tabs[i].session
         {
-            s.files.show(ui, self.active, allow);
+            // Keep the file toolbar full width on smaller displays.
+            if ui.available_width() < 960. {
+                s.files.show(ui, self.active, allow);
+                s.monitor.show(ui, self.active);
+            } else {
+                s.monitor.show(ui, self.active);
+                s.files.show(ui, self.active, allow);
+            }
         }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(12))
