@@ -106,7 +106,11 @@ impl Tab {
             Err(e) => self.end("指纹验证失败", Some(format!("{e:#}"))),
         }
     }
-    pub fn poll(&mut self, ctx: &egui::Context, store: &mut Store, mut budget: usize) {
+    pub fn poll(&mut self, ctx: &egui::Context, store: &mut Store, active: bool) {
+        let mut budget: usize = if active { 256 * 1024 } else { 64 * 1024 };
+        if let Some(s) = &self.session {
+            s.set_visible(active);
+        }
         while let Some(s) = &mut self.session {
             match s.events.try_recv() {
                 Ok(Event::Unlock(reply)) => {
@@ -134,6 +138,7 @@ impl Tab {
                     self.live = true;
                     self.status = "已连接";
                     if self.profile.id != 0
+                        && store.catalog.recent.first() != Some(&self.profile.id)
                         && let Err(e) = store.update(|c| {
                             c.record(&self.profile);
                             Ok(())
@@ -146,7 +151,11 @@ impl Tab {
                     self.terminal.feed(&bytes);
                     budget = budget.saturating_sub(bytes.len());
                     if budget == 0 {
-                        ctx.request_repaint();
+                        if active {
+                            ctx.request_repaint();
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+                        }
                         break;
                     }
                 }

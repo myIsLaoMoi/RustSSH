@@ -82,7 +82,9 @@ impl Editor {
             p.protect(&self.secret)?;
         } else {
             ensure!(
-                p.encrypted.is_some() && c.get(p.id).is_some_and(|old| old.same_login(&p)),
+                p.encrypted.is_some()
+                    && c.get(p.id)
+                        .is_some_and(|old| old.same_login(&p) && old.host == p.host),
                 "请输入要保存的密码。修改登录地址或用户名后需要重新输入。"
             );
         }
@@ -513,7 +515,7 @@ impl Manager {
                                             ui.selectable_value(
                                                 &mut self.view,
                                                 View::Folder(f.clone()),
-                                                format!("▸ {name}"),
+                                                format!("›  {name}"),
                                             )
                                             .on_hover_text(f);
                                         });
@@ -745,4 +747,32 @@ fn editor_keyboard_navigation_and_cancel() {
     frame(&mut manager, vec![key(Key::Escape)]);
     assert!(!manager.active());
     assert!(store.catalog.profiles.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn saved_secret_is_not_copied_or_retargeted() -> Result<()> {
+    let dir = crate::storage::tests::Temp::new();
+    let mut store = dir.open();
+    let mut p = Profile {
+        user: "guest".into(),
+        host: "127.0.0.1".into(),
+        port: 22,
+        ..Default::default()
+    };
+    p.protect("test-only")?;
+    let p = store.update(|c| c.save(p))?;
+    let mut m = Manager {
+        selected: p.id,
+        ..Default::default()
+    };
+    m.action(Action::Copy, &mut store)?;
+    let copy = m.editor.take().unwrap();
+    assert!(!copy.remember && copy.p.encrypted.is_none() && copy.p.id == 0);
+    let mut e = Editor::new(p);
+    e.p.host = "another.example".into();
+    assert!(e.prepare(&store.catalog).is_err());
+    e.remember = false;
+    assert!(e.prepare(&store.catalog)?.encrypted.is_none());
+    Ok(())
 }

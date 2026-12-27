@@ -310,7 +310,7 @@ fn loopback(
 fn wait_for(app: &mut App, ctx: &egui::Context, ready: impl Fn(&App) -> bool) {
     for _ in 0..500 {
         for t in &mut app.tabs {
-            t.poll(ctx, &mut app.store, 65536);
+            t.poll(ctx, &mut app.store, t.id == app.active);
         }
         if ready(app) {
             return;
@@ -419,4 +419,26 @@ fn desktop_benchmark() {
     let mut app = std::process::Command::new(exe).spawn().unwrap();
     println!("benchmark PID {}", app.id());
     assert!(app.wait().unwrap().success());
+}
+
+#[tokio::test]
+async fn dropping_one_live_session_releases_only_its_connection() {
+    let mut a = fixture("fixture", false).await;
+    let mut b = fixture("fixture", false).await;
+    a.trust.send(true).unwrap();
+    b.trust.send(true).unwrap();
+    assert!(matches!(next(&mut a.client).await, Event::Ready));
+    assert!(matches!(next(&mut b.client).await, Event::Ready));
+    drop(a.client);
+    timeout(Duration::from_secs(4), a.done)
+        .await
+        .unwrap()
+        .unwrap();
+    b.client.input.send(b"still here".to_vec()).await.unwrap();
+    assert!(matches!(next(&mut b.client).await,Event::Data(d) if d==b"still here"));
+    drop(b.client);
+    timeout(Duration::from_secs(4), b.done)
+        .await
+        .unwrap()
+        .unwrap();
 }

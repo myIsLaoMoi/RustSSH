@@ -379,6 +379,8 @@ impl App {
                         if ui.button(" ＋ ").on_hover_text("打开连接管理器").clicked() {
                             action = Some(Action::Manager);
                         }
+                        let tab_width =
+                            (ui.available_width() / self.tabs.len() as f32 - 3.).clamp(96., 157.);
                         egui::ScrollArea::horizontal()
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
@@ -386,8 +388,10 @@ impl App {
                                 for t in &self.tabs {
                                     let tid = t.id;
                                     let active = tid == id;
-                                    let (rect, _) = ui
-                                        .allocate_exact_size(vec2(157., 32.), egui::Sense::hover());
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        vec2(tab_width, 32.),
+                                        egui::Sense::hover(),
+                                    );
                                     let mut body = rect;
                                     body.max.x -= 26.;
                                     let resp = ui
@@ -403,7 +407,7 @@ impl App {
                                             t.status
                                         ));
                                     if active && self.scroll {
-                                        resp.scroll_to_me(None);
+                                        ui.scroll_to_rect(rect, None);
                                     }
                                     if resp.clicked() {
                                         action = Some(Action::Select(tid));
@@ -619,15 +623,7 @@ impl eframe::App for App {
             self.closing = Some(Close::Exit);
         }
         for t in &mut self.tabs {
-            t.poll(
-                ctx,
-                &mut self.store,
-                if t.id == self.active {
-                    256 * 1024
-                } else {
-                    32 * 1024
-                },
-            );
+            t.poll(ctx, &mut self.store, t.id == self.active);
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -667,10 +663,34 @@ fn configure(ctx: &egui::Context) {
     )
     .join("Fonts");
     for name in ["msyh.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"] {
-        if let Ok(bytes) = std::fs::read(dir.join(name)) {
-            fonts
-                .font_data
-                .insert("zh".into(), egui::FontData::from_owned(bytes).into());
+        // System fonts are large. Deny writers while the mapped view is in use.
+        use std::os::windows::fs::OpenOptionsExt;
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join(name))
+        {
+            // SAFETY: the read-only view retains the non-writable file handle, and
+            // Windows disallows conflicting writable opens while it is held.
+            struct FontFile {
+                map: memmap2::Mmap,
+                _file: std::fs::File,
+            }
+            impl AsRef<[u8]> for FontFile {
+                fn as_ref(&self) -> &[u8] {
+                    &self.map
+                }
+            }
+            let data = match unsafe { memmap2::Mmap::map(&file) } {
+                Ok(map) => {
+                    egui::FontData::from_blob(std::sync::Arc::new(FontFile { map, _file: file }), 0)
+                }
+                Err(_) => match std::fs::read(dir.join(name)) {
+                    Ok(bytes) => egui::FontData::from_owned(bytes),
+                    Err(_) => continue,
+                },
+            };
+            fonts.font_data.insert("zh".into(), data.into());
             for family in fonts.families.values_mut() {
                 family.push("zh".into());
             }

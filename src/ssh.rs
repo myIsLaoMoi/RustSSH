@@ -4,7 +4,13 @@ use russh::{
     ChannelMsg, Disconnect, client,
     keys::{HashAlg, PublicKeyOrCertificate},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -31,14 +37,23 @@ pub enum Event {
 }
 
 #[derive(Clone)]
-struct Events(mpsc::Sender<Event>, egui::Context);
+struct Events {
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+    visible: Arc<AtomicBool>,
+}
 impl Events {
     async fn send(&self, event: Event) -> Result<()> {
-        self.0
+        let background = matches!(event, Event::Data(_)) && !self.visible.load(Ordering::Relaxed);
+        self.tx
             .send(event)
             .await
             .map_err(|_| anyhow::anyhow!("窗口已关闭"))?;
-        self.1.request_repaint();
+        if background {
+            self.ctx.request_repaint_after(Duration::from_millis(40));
+        } else {
+            self.ctx.request_repaint();
+        }
         Ok(())
     }
 }
@@ -49,10 +64,14 @@ pub struct Session {
     pub events: mpsc::Receiver<Event>,
     pub input: mpsc::Sender<Vec<u8>>,
     pub size: watch::Sender<Size>,
+    visible: Arc<AtomicBool>,
     _cancel: oneshot::Sender<()>,
 }
 
 impl Session {
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
+    }
     pub fn start(
         rt: &tokio::runtime::Handle,
         login: Login,
@@ -63,7 +82,12 @@ impl Session {
         let (input, rx) = mpsc::channel(64);
         let (size, sizes) = watch::channel(size);
         let (cancel, stop) = oneshot::channel();
-        let sink = Events(tx, ctx);
+        let visible = Arc::new(AtomicBool::new(true));
+        let sink = Events {
+            tx,
+            ctx,
+            visible: visible.clone(),
+        };
         rt.spawn(async move {
             tokio::select! {
                 biased;
@@ -77,6 +101,7 @@ impl Session {
             events,
             input,
             size,
+            visible,
             _cancel: cancel,
         }
     }
@@ -101,7 +126,7 @@ impl client::Handler for Handler {
         }
         tokio::select! {
             biased;
-            _ = self.0.0.closed() => Ok(false),
+            _ = self.0.tx.closed() => Ok(false),
             answer = decision => Ok(answer.unwrap_or(false)),
         }
     }

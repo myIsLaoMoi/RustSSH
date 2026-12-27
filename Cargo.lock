@@ -2843,6 +2843,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "eframe",
+ "memmap2",
  "rand",
  "redb",
  "russh",
