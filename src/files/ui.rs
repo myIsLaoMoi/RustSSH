@@ -1,8 +1,8 @@
 use super::*;
 use crate::{BLUE, INK, LIGHT, QUIET, RED, dialog, primary};
 use egui::{
-    Align, Align2, Button, Color32, FontId, Frame, Key, Layout, Margin, Rect, RichText, ScrollArea,
-    Sense, TextEdit, Ui, vec2,
+    Align, Align2, Button, Color32, FontId, Key, Layout, Rect, RichText, ScrollArea, Sense,
+    TextEdit, Ui, vec2,
 };
 use std::collections::{HashSet, VecDeque};
 
@@ -829,7 +829,7 @@ impl Panel {
                 }
             });
     }
-    pub fn show(&mut self, ui: &mut Ui, id: u64, allow: bool) {
+    pub fn show(&mut self, ui: &mut Ui, id: u64, allow: bool) -> bool {
         let ctx = ui.ctx().clone();
         if allow && ctx.current_pass_index() == 0 {
             let files = ctx.input(|i| {
@@ -844,150 +844,143 @@ impl Panel {
             }
         }
         if !self.visible {
-            return;
+            return false;
         }
-        let max = (ui.available_height() - 148.).max(175.);
         let mut act = None;
-        egui::Panel::bottom(("sftp", id))
-            .resizable(true)
-            .default_size(250.0_f32.min(max))
-            .size_range(165.0..=max)
-            .frame(
-                Frame::NONE
-                    .fill(Color32::WHITE)
-                    .inner_margin(Margin::symmetric(12, 5)),
-            )
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6., 3.);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.show_tasks,
-                        false,
-                        RichText::new("远程文件").strong(),
-                    );
-                    let running = self.running();
-                    ui.selectable_value(
-                        &mut self.show_tasks,
-                        true,
-                        format!("任务  {} / {}", running, self.tasks.len()),
-                    );
-                    if self.busy {
-                        ui.spinner();
-                    }
-                    let status = if !self.issue.is_empty() {
-                        RichText::new(&self.issue).color(RED)
-                    } else if !self.message.is_empty() {
-                        RichText::new(&self.message).color(QUIET)
-                    } else {
-                        RichText::new(format!(
-                            "{} 项   ·   已选 {}   ·   Ctrl / Shift 多选",
-                            self.entries.len(),
-                            self.selected.len()
-                        ))
-                        .color(QUIET)
-                    };
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("收起").clicked() {
-                            self.visible = false;
-                        }
-                        if !self.issue.is_empty() && ui.button("×").clicked() {
-                            self.issue.clear();
-                        }
-                        ui.add(egui::Label::new(status).truncate())
-                            .on_hover_text(&self.issue);
-                    });
-                });
-                if self.show_tasks {
-                    self.queue(ui);
-                    return;
+        let mut commands = false;
+        crate::bottom_panel(ui, id).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6., 3.);
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.show_tasks,
+                    false,
+                    RichText::new("远程文件").strong(),
+                );
+                let running = self.running();
+                ui.selectable_value(
+                    &mut self.show_tasks,
+                    true,
+                    format!("任务  {} / {}", running, self.tasks.len()),
+                );
+                commands = ui.selectable_label(false, "常用命令").clicked();
+                if self.busy {
+                    ui.spinner();
                 }
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("主目录").clicked() {
-                            self.go(".".into());
-                        }
-                        if ui.button("上一级").clicked() {
-                            self.go(parent(&self.dir).into());
-                        }
-                        let r = ui.add(
-                            TextEdit::singleline(&mut self.path)
-                                .id(egui::Id::unique(("remote-path", id)))
-                                .hint_text("输入远程路径，回车跳转")
-                                .desired_width((ui.available_width() - 242.).max(100.)),
-                        );
-                        if ui.button("转到").clicked()
-                            || (r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)))
-                        {
-                            let path = if self.path.starts_with('/') || self.dir.is_empty() {
-                                self.path.clone()
-                            } else {
-                                child(&self.dir, &self.path)
-                            };
-                            self.go(path);
-                        }
-                        if ui.button("刷新").clicked() {
-                            self.refresh();
-                        }
-                        ui.menu_button("目录联动", |ui| {
-                            if ui.checkbox(&mut self.follow, "跟随终端 OSC 7").changed() {
-                                self.tracker = Default::default();
-                                self.next_dir = None;
-                            }
-                            if ui.button("读取终端目录").clicked() {
-                                act = Some(Act::Query);
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(!self.dir.is_empty(), Button::new("终端切到此目录"))
-                                .clicked()
-                            {
-                                act = Some(Act::Cd);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui
-                                .add_enabled(self.running() == 0, Button::new("重开 SFTP 通道"))
-                                .clicked()
-                            {
-                                act = Some(Act::Reset);
-                                ui.close();
-                            }
-                        });
-                        if ui.checkbox(&mut self.hidden, "隐藏项").changed() {
-                            self.anchor = None;
-                            if !self.hidden {
-                                self.selected.retain(|n| !n.starts_with('.'));
-                            }
-                        }
-                    });
-                    ui.add_enabled_ui(!self.dir.is_empty(), |ui| {
-                        ui.horizontal(|ui| {
-                            let n = self.selected.len();
-                            for (name, a, ok) in [
-                                ("上传", Act::Upload, self.picker.is_none()),
-                                ("下载", Act::Download, n > 0 && self.picker.is_none()),
-                                ("新建文件", Act::Create, true),
-                                ("新建目录", Act::Folder, true),
-                                ("重命名", Act::Rename, n == 1),
-                                ("权限", Act::Mode, n == 1),
-                                ("编辑", Act::Edit, n == 1),
-                                ("删除", Act::Remove, n > 0),
-                            ] {
-                                if ui.add_enabled(ok, Button::new(name)).clicked() {
-                                    act = Some(a);
-                                }
-                            }
-                            if ui.available_width() > 155. {
-                                ui.colored_label(QUIET, "可从资源管理器拖入文件");
-                            }
-                        });
-                        self.table(ui, &mut act);
-                    });
+                let status = if !self.issue.is_empty() {
+                    RichText::new(&self.issue).color(RED)
+                } else if !self.message.is_empty() {
+                    RichText::new(&self.message).color(QUIET)
+                } else {
+                    RichText::new(format!(
+                        "{} 项   ·   已选 {}   ·   Ctrl / Shift 多选",
+                        self.entries.len(),
+                        self.selected.len()
+                    ))
+                    .color(QUIET)
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("收起").clicked() {
+                        self.visible = false;
+                    }
+                    if !self.issue.is_empty() && ui.button("×").clicked() {
+                        self.issue.clear();
+                    }
+                    ui.add(egui::Label::new(status).truncate())
+                        .on_hover_text(&self.issue);
                 });
             });
+            if self.show_tasks {
+                self.queue(ui);
+                return;
+            }
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("主目录").clicked() {
+                        self.go(".".into());
+                    }
+                    if ui.button("上一级").clicked() {
+                        self.go(parent(&self.dir).into());
+                    }
+                    let r = ui.add(
+                        TextEdit::singleline(&mut self.path)
+                            .id(egui::Id::unique(("remote-path", id)))
+                            .hint_text("输入远程路径，回车跳转")
+                            .desired_width((ui.available_width() - 242.).max(100.)),
+                    );
+                    if ui.button("转到").clicked()
+                        || (r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        let path = if self.path.starts_with('/') || self.dir.is_empty() {
+                            self.path.clone()
+                        } else {
+                            child(&self.dir, &self.path)
+                        };
+                        self.go(path);
+                    }
+                    if ui.button("刷新").clicked() {
+                        self.refresh();
+                    }
+                    ui.menu_button("目录联动", |ui| {
+                        if ui.checkbox(&mut self.follow, "跟随终端 OSC 7").changed() {
+                            self.tracker = Default::default();
+                            self.next_dir = None;
+                        }
+                        if ui.button("读取终端目录").clicked() {
+                            act = Some(Act::Query);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!self.dir.is_empty(), Button::new("终端切到此目录"))
+                            .clicked()
+                        {
+                            act = Some(Act::Cd);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(self.running() == 0, Button::new("重开 SFTP 通道"))
+                            .clicked()
+                        {
+                            act = Some(Act::Reset);
+                            ui.close();
+                        }
+                    });
+                    if ui.checkbox(&mut self.hidden, "隐藏项").changed() {
+                        self.anchor = None;
+                        if !self.hidden {
+                            self.selected.retain(|n| !n.starts_with('.'));
+                        }
+                    }
+                });
+                ui.add_enabled_ui(!self.dir.is_empty(), |ui| {
+                    ui.horizontal(|ui| {
+                        let n = self.selected.len();
+                        for (name, a, ok) in [
+                            ("上传", Act::Upload, self.picker.is_none()),
+                            ("下载", Act::Download, n > 0 && self.picker.is_none()),
+                            ("新建文件", Act::Create, true),
+                            ("新建目录", Act::Folder, true),
+                            ("重命名", Act::Rename, n == 1),
+                            ("权限", Act::Mode, n == 1),
+                            ("编辑", Act::Edit, n == 1),
+                            ("删除", Act::Remove, n > 0),
+                        ] {
+                            if ui.add_enabled(ok, Button::new(name)).clicked() {
+                                act = Some(a);
+                            }
+                        }
+                        if ui.available_width() > 155. {
+                            ui.colored_label(QUIET, "可从资源管理器拖入文件");
+                        }
+                    });
+                    self.table(ui, &mut act);
+                });
+            });
+        });
         if let Some(a) = act {
             self.action(&ctx, a);
         }
+        commands
     }
 }
 

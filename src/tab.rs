@@ -64,6 +64,7 @@ impl Tab {
     }
     pub fn pending(&self) -> bool {
         self.error.is_some()
+            || self.terminal.pending_paste.is_some()
             || self.verify.is_some()
             || self.prompt.is_some()
             || self.session.as_ref().is_some_and(|s| s.files.pending())
@@ -91,6 +92,7 @@ impl Tab {
                 ));
             }
         }
+        self.terminal.pending_paste = None;
         self.session = None;
         self.live = false;
         self.verify = None;
@@ -208,6 +210,9 @@ impl Tab {
             if m.inner || m.should_close() {
                 self.error = None;
             }
+        } else if self.live && self.terminal.pending_paste.is_some() {
+            let input = self.terminal.confirm_paste(ctx, &self.profile.label());
+            self.send(input);
         } else if let Some(p) = &mut self.prompt {
             let key = self.profile.key.is_some();
             let m = dialog("unlock").show(ctx, |ui| {

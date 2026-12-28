@@ -237,8 +237,10 @@ impl Catalog {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub terminal: crate::preferences::Preferences,
     pub show_manager: bool,
 }
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("catalog");
@@ -246,6 +248,7 @@ pub struct Store {
     db: Database,
     dir: PathBuf,
     pub catalog: Catalog,
+    pub commands: Vec<crate::commands::Command>,
     pub settings: Settings,
 }
 
@@ -264,23 +267,32 @@ impl Store {
             .create(dir.join("rustssh.redb"))
             .context("无法打开连接库，请检查目录权限，或关闭同一目录下的另一个 RustSSH")?;
         let tx = db.begin_write()?;
-        let catalog = {
+        let (catalog, commands) = {
             let table = tx.open_table(TABLE)?;
             use redb::ReadableTable;
-            match table.get("v1")? {
+            let catalog = match table.get("v1")? {
                 Some(v) => serde_json::from_slice(v.value()).context("连接库格式错误")?,
                 None => Catalog::default(),
-            }
+            };
+            let commands = match table.get("commands-v1")? {
+                Some(v) => serde_json::from_slice(v.value()).context("常用命令格式错误")?,
+                None => vec![],
+            };
+            (catalog, commands)
         };
         tx.commit()?;
         let path = dir.join("config.toml");
-        let settings = if path.try_exists()? {
+        let mut settings: Settings = if path.try_exists()? {
             toml::from_str(&fs::read_to_string(path)?).context("config.toml 配置错误")?
         } else {
-            let s = Settings { show_manager: true };
+            let s = Settings {
+                show_manager: true,
+                terminal: Default::default(),
+            };
             replace(&path, toml::to_string(&s)?.as_bytes())?;
             s
         };
+        settings.terminal.normalize();
         fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -289,11 +301,26 @@ impl Store {
             dir,
             db,
             catalog,
+            commands,
             settings,
         })
     }
     pub fn startup(&mut self, show_manager: bool) -> Result<()> {
-        let s = Settings { show_manager };
+        self.save_settings(Settings {
+            show_manager,
+            ..self.settings.clone()
+        })
+    }
+    pub fn save_commands(&mut self, commands: Vec<crate::commands::Command>) -> Result<()> {
+        let bytes = serde_json::to_vec(&commands)?;
+        let tx = self.db.begin_write()?;
+        tx.open_table(TABLE)?
+            .insert("commands-v1", bytes.as_slice())?;
+        tx.commit()?;
+        self.commands = commands;
+        Ok(())
+    }
+    pub fn save_settings(&mut self, s: Settings) -> Result<()> {
         replace(
             &self.dir.join("config.toml"),
             toml::to_string(&s)?.as_bytes(),
@@ -404,6 +431,41 @@ pub mod tests {
             Ok(())
         })?;
         assert!(s.catalog.recent.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_plain_config_preserves_startup_and_connections() -> Result<()> {
+        let dir = Temp::new();
+        fs::write(dir.0.join("config.toml"), "show_manager = false\n")?;
+        let mut s = dir.open();
+        assert!(!s.settings.show_manager);
+        assert_eq!(s.settings.terminal.history, 10000);
+        let p = s.update(|c| {
+            c.save(Profile {
+                host: "example".into(),
+                port: 22,
+                user: "test".into(),
+                ..Default::default()
+            })
+        })?;
+        let mut settings = s.settings.clone();
+        settings.terminal.size = 20;
+        settings.terminal.history = 1200;
+        settings.terminal.font = "Consolas".into();
+        settings.terminal.theme = crate::preferences::Theme::Sand;
+        s.save_settings(settings.clone())?;
+        s.startup(true)?;
+        s.save_commands(vec![crate::commands::Command {
+            name: "日期".into(),
+            text: "date".into(),
+            ..Default::default()
+        }])?;
+        drop(s);
+        let s = dir.open();
+        assert!(s.settings.show_manager && s.settings.terminal == settings.terminal);
+        assert_eq!(s.catalog.get(p.id).unwrap().host, "example");
+        assert_eq!(s.commands[0].text, "date");
         Ok(())
     }
 }

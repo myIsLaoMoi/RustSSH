@@ -2988,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "rustssh"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2996,6 +2996,7 @@ dependencies = [
  "memmap2",
  "rand",
  "redb",
+ "regex-syntax",
  "rfd",
  "russh",
  "russh-sftp",

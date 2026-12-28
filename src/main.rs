@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
 mod files;
 mod manager;
 mod monitor;
+mod preferences;
 mod ssh;
 mod storage;
 mod tab;
@@ -31,6 +33,19 @@ fn primary(text: &str) -> Button<'_> {
         .stroke(egui::Stroke::NONE)
         .corner_radius(5)
         .min_size(vec2(92., 32.))
+}
+
+fn bottom_panel(ui: &Ui, id: u64) -> egui::Panel {
+    let max = (ui.available_height() - 148.).max(175.);
+    egui::Panel::bottom(("tools", id))
+        .resizable(true)
+        .default_size(250.0_f32.min(max))
+        .size_range(165.0..=max)
+        .frame(
+            Frame::NONE
+                .fill(Color::WHITE)
+                .inner_margin(Margin::symmetric(12, 5)),
+        )
 }
 
 fn dialog(id: &str) -> egui::Modal {
@@ -66,6 +81,11 @@ enum Action {
     New,
     Manager,
     Files,
+    Commands,
+    Fill(usize),
+    Find,
+    Zoom(i16),
+    Settings,
     Monitor,
     Select(u64),
     Duplicate(u64),
@@ -81,6 +101,9 @@ struct App {
     scroll: bool,
     manager: Manager,
     store: Store,
+    commands: commands::Library,
+    prefs: Option<preferences::Preferences>,
+    issue: String,
     closing: Option<Close>,
     exiting: bool,
     size: ssh::Size,
@@ -102,6 +125,9 @@ impl App {
             scroll: false,
             manager,
             store,
+            commands: Default::default(),
+            prefs: None,
+            issue: String::new(),
             closing: None,
             exiting: false,
             size: (100, 30),
@@ -117,7 +143,8 @@ impl App {
     fn start(&mut self, ctx: &egui::Context, req: Request, replace: Option<usize>) {
         self.serial += 1;
         self.active = self.serial;
-        let t = Tab::start(self.active, req, self.size, self.rt.handle(), ctx);
+        let mut t = Tab::start(self.active, req, self.size, self.rt.handle(), ctx);
+        t.terminal.configure(&self.store.settings.terminal);
         if let Some(i) = replace {
             self.tabs[i] = t;
         } else {
@@ -147,9 +174,79 @@ impl App {
             }
         }
     }
+    fn save_preferences(&mut self, prefs: preferences::Preferences) {
+        let mut settings = self.store.settings.clone();
+        let reconfigure =
+            settings.terminal.theme != prefs.theme || settings.terminal.history != prefs.history;
+        settings.terminal = prefs;
+        match self.store.save_settings(settings) {
+            Ok(()) => {
+                if reconfigure {
+                    for t in &mut self.tabs {
+                        t.terminal.configure(&self.store.settings.terminal);
+                    }
+                }
+                self.prefs = None;
+                self.issue.clear();
+            }
+            Err(e) => {
+                self.issue = format!("无法保存终端设置 · {e}");
+                self.prefs = Some(self.store.settings.terminal.clone());
+            }
+        }
+    }
     fn perform(&mut self, ctx: &egui::Context, a: Action) {
         match a {
             Action::New => self.manager.new_profile(),
+            Action::Commands => {
+                if self.commands.open == Some(self.active) {
+                    self.commands.open = None;
+                } else {
+                    self.commands.open = Some(self.active);
+                    if let Some(i) = self.index(self.active)
+                        && let Some(s) = &mut self.tabs[i].session
+                    {
+                        s.files.visible = false;
+                    }
+                }
+            }
+            Action::Fill(index) => {
+                if !self.blocked()
+                    && let Some(i) = self.index(self.active)
+                    && self.tabs[i].live
+                    && let Some(c) = self.store.commands.get(index)
+                    && c.validate().is_ok()
+                {
+                    let t = &mut self.tabs[i];
+                    let bytes = t.terminal.insert(&c.text);
+                    t.send(bytes);
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id)
+                        }
+                    });
+                }
+            }
+            Action::Settings => {
+                self.prefs = Some(self.store.settings.terminal.clone());
+            }
+            Action::Find => {
+                if let Some(i) = self.index(self.active) {
+                    self.tabs[i].terminal.open_search();
+                }
+            }
+            Action::Zoom(delta) => {
+                let mut prefs = self.store.settings.terminal.clone();
+                prefs.size = if delta == 0 {
+                    16
+                } else {
+                    prefs.size.saturating_add_signed(delta)
+                };
+                prefs.normalize();
+                if prefs != self.store.settings.terminal {
+                    self.save_preferences(prefs);
+                }
+            }
             Action::Files | Action::Monitor => {
                 if let Some(i) = self.index(self.active)
                     && let Some(s) = &mut self.tabs[i].session
@@ -157,6 +254,7 @@ impl App {
                     if matches!(a, Action::Monitor) {
                         s.monitor.toggle();
                     } else {
+                        self.commands.open = None;
                         s.files.toggle();
                     }
                 }
@@ -223,6 +321,10 @@ impl App {
                 };
                 if m.ctrl && !m.alt {
                     match (key, m.shift) {
+                        (Key::F, true) => return Some(Action::Find),
+                        (Key::Plus | Key::Equals, _) => return Some(Action::Zoom(1)),
+                        (Key::Minus, _) => return Some(Action::Zoom(-1)),
+                        (Key::Num0, false) => return Some(Action::Zoom(0)),
                         (Key::N, false) => return Some(Action::New),
                         (Key::T, false) => return Some(Action::Manager),
                         (Key::W, true) => return Some(Action::Close(Close::One(self.active))),
@@ -257,7 +359,11 @@ impl App {
         })
     }
     fn blocked(&self) -> bool {
-        self.manager.active() || self.closing.is_some() || self.current().is_some_and(Tab::pending)
+        self.manager.active()
+            || self.commands.pending()
+            || self.prefs.is_some()
+            || self.closing.is_some()
+            || self.current().is_some_and(Tab::pending)
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(c) = self.closing {
@@ -306,6 +412,18 @@ impl App {
             } else if m.inner.1 {
                 self.closing = None;
                 self.close(ctx, c);
+            }
+        } else if self.commands.pending() {
+            self.commands.dialog(ctx, &mut self.store);
+        } else if let Some(settings) = &mut self.prefs {
+            if let Some(save) =
+                settings.show(ctx, self.store.settings.terminal.history, &self.issue)
+            {
+                let prefs = self.prefs.take().unwrap();
+                self.issue.clear();
+                if save {
+                    self.save_preferences(prefs);
+                }
             }
         } else if self.manager.active() {
             if let Some(req) = self.manager.show(ctx, &mut self.store) {
@@ -364,7 +482,20 @@ impl App {
                             action = Some(Action::Monitor);
                         }
                     }
-                    if current.is_some() {
+                    if ui
+                        .selectable_label(self.commands.open == Some(id), "常用命令")
+                        .clicked()
+                    {
+                        action = Some(Action::Commands);
+                    }
+                    if ui
+                        .button("设置")
+                        .on_hover_text("终端字体、配色和滚动历史")
+                        .clicked()
+                    {
+                        action = Some(Action::Settings);
+                    }
+                    if current.is_some() && ui.available_width() > 150. {
                         if ui
                             .button("复制会话")
                             .on_hover_text("Ctrl+Shift+D")
@@ -384,7 +515,9 @@ impl App {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.colored_label(QUIET, concat!("v", env!("CARGO_PKG_VERSION")));
+                        if ui.available_width() > 58. {
+                            ui.colored_label(QUIET, concat!("v", env!("CARGO_PKG_VERSION")));
+                        }
                     });
                 });
             });
@@ -557,7 +690,7 @@ impl App {
     fn screen(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
-        let font = FontId::monospace(16.);
+        let font = self.store.settings.terminal.font_id(&ctx);
         let cell = ui.fonts_mut(|f| {
             vec2(
                 f.glyph_width(&font, 'M').ceil(),
@@ -579,7 +712,14 @@ impl App {
                 ctx.request_repaint();
             }
             if t.live || t.session.is_none() {
-                t.terminal.draw(ui, rect, cell, font, t.live && !blocked);
+                t.terminal.draw(
+                    ui,
+                    rect,
+                    cell,
+                    font,
+                    t.live && !blocked && !Self::editing(&ctx, t.id),
+                    t.live,
+                );
                 if !t.live
                     && ui
                         .put(
@@ -633,13 +773,30 @@ impl App {
             self.manager.visible = true;
         }
     }
+    fn editing(ctx: &egui::Context, id: u64) -> bool {
+        Self::text_fields(id)
+            .iter()
+            .any(|id| ctx.memory(|m| m.has_focus(*id)))
+    }
+    fn text_fields(id: u64) -> [egui::Id; 3] {
+        [
+            egui::Id::unique(("remote-path", id)),
+            commands::search_id(),
+            terminal::search_id(id),
+        ]
+    }
     fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.spacing_mut().item_spacing.y = 0.;
         if ctx.current_pass_index() == 0 && !egui::Popup::is_any_open(&ctx) {
-            let path_focus =
-                ctx.memory(|m| m.has_focus(egui::Id::unique(("remote-path", self.active))));
-            if !self.blocked() && !path_focus {
+            // egui dismisses focused text fields on Escape before frame dispatch.
+            // Keep that key (and focus navigation) out of the PTY.
+            let editing = ctx.memory(|m| {
+                Self::text_fields(self.active)
+                    .iter()
+                    .any(|id| m.has_focus(*id) || m.had_focus_last_frame(*id))
+            });
+            if !self.blocked() && !editing {
                 if let Some(a) = self.shortcut(&ctx) {
                     self.perform(&ctx, a);
                 } else if let Some(i) = self.index(self.active) {
@@ -668,21 +825,50 @@ impl App {
             }
         }
         let allow = !self.blocked() && !egui::Popup::is_any_open(&ctx);
+        let wide = ui.available_width() >= 960.;
+        let mut action = None;
+        let mut live = false;
         if let Some(i) = self.index(self.active)
             && self.tabs[i].live
             && let Some(s) = &mut self.tabs[i].session
         {
-            // Keep the file toolbar full width on smaller displays.
-            if ui.available_width() < 960. {
-                s.files.show(ui, self.active, allow);
+            live = true;
+            if wide {
                 s.monitor.show(ui, self.active);
-            } else {
-                s.monitor.show(ui, self.active);
-                s.files.show(ui, self.active, allow);
+            }
+            if s.files.show(ui, self.active, allow) {
+                action = Some(Action::Commands);
+            }
+            if s.files.visible && self.commands.open == Some(self.active) {
+                self.commands.open = None;
             }
         }
+        if self.commands.open == Some(self.active) {
+            action = self.commands.show(ui, &mut self.store, self.active, live);
+        }
+        if let Some(i) = self.index(self.active) {
+            let t = &mut self.tabs[i];
+            if !wide
+                && live
+                && let Some(s) = &mut t.session
+            {
+                s.monitor.show(ui, self.active);
+            }
+            t.terminal.search_bar(ui, self.active, allow);
+        }
+        if let Some(a) = action {
+            self.perform(&ctx, a);
+        }
+        let bg = if self
+            .current()
+            .is_some_and(|t| t.live || t.session.is_none())
+        {
+            self.store.settings.terminal.theme.background()
+        } else {
+            BG
+        };
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(12))
+            .frame(Frame::NONE.fill(bg).inner_margin(12))
             .show(ui, |ui| self.screen(ui));
         self.dialogs(&ctx);
     }
@@ -733,10 +919,8 @@ fn mark(p: &egui::Painter, r: Rect, bg: Color, fg: Color) {
 fn configure(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Light);
     let mut fonts = egui::FontDefinitions::default();
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()),
-    )
-    .join("Fonts");
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    let dir = preferences::fonts_dir();
     for name in ["msyh.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"] {
         // System fonts are large. Deny writers while the mapped view is in use.
         use std::os::windows::fs::OpenOptionsExt;
@@ -772,6 +956,7 @@ fn configure(ctx: &egui::Context) {
             break;
         }
     }
+    preferences::install(&mut fonts);
     ctx.set_fonts(fonts);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = vec2(9., 7.);

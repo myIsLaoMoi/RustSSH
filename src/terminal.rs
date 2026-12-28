@@ -1,3 +1,5 @@
+mod find;
+use crate::preferences::{Preferences, Theme};
 use crate::ssh::Size;
 use alacritty_terminal::{
     Term,
@@ -8,20 +10,24 @@ use alacritty_terminal::{
     term::{Config, TermMode, cell::Flags, test::TermSize},
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
+use alacritty_terminal::{
+    grid::Dimensions,
+    vte::ansi::{ClearMode, Handler},
+};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Ui, vec2};
+pub use find::search_id;
 use std::{cell::RefCell, rc::Rc, time::Instant};
 pub const BG: Color32 = Color32::from_rgb(18, 25, 37);
-const FG: Color32 = Color32::from_rgb(220, 229, 240);
 
 #[derive(Clone, Default)]
-struct Replies(Rc<RefCell<Vec<u8>>>);
+struct Replies(Rc<RefCell<Vec<u8>>>, Rc<std::cell::Cell<Theme>>);
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
         // Never grant the remote shell clipboard access.
         let reply = match event {
             Event::PtyWrite(text) => text,
             Event::ColorRequest(index, respond) => {
-                let [r, g, b, _] = palette(index).to_array();
+                let [r, g, b, _] = palette(index, self.1.get()).to_array();
                 respond(Rgb { r, g, b })
             }
             _ => return,
@@ -39,6 +45,8 @@ pub struct Terminal {
     replies: Replies,
     pub size: Size,
     composition: String,
+    find: Option<Box<find::Find>>,
+    pub pending_paste: Option<String>,
 }
 
 impl Terminal {
@@ -51,14 +59,31 @@ impl Terminal {
             replies,
             size,
             composition: String::new(),
+            find: None,
+            pending_paste: None,
+        }
+    }
+    pub fn configure(&mut self, prefs: &Preferences) {
+        self.replies.1.set(prefs.theme);
+        self.term.set_options(Config {
+            scrolling_history: prefs.history,
+            ..Default::default()
+        });
+        self.invalidate();
+    }
+    fn invalidate(&mut self) {
+        if let Some(f) = &mut self.find {
+            f.invalidate();
         }
     }
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.invalidate();
         self.parser.advance(&mut self.term, bytes);
     }
     pub fn replies(&mut self, ctx: &egui::Context) -> Vec<u8> {
         if let Some(end) = self.parser.sync_timeout().sync_timeout() {
             if end <= Instant::now() {
+                self.invalidate();
                 self.parser.stop_sync(&mut self.term)
             } else {
                 ctx.request_repaint_after(end.saturating_duration_since(Instant::now()))
@@ -67,6 +92,7 @@ impl Terminal {
         self.replies.0.take()
     }
     pub fn resize(&mut self, size: Size) {
+        self.invalidate();
         self.term.resize(dimensions(size));
         self.size = size;
     }
@@ -101,7 +127,13 @@ impl Terminal {
                     bytes.extend(text.bytes())
                 }
                 egui::Event::Text(text) => bytes.extend(text.bytes()),
-                egui::Event::Paste(text) => bytes.extend(paste(&text, mode)),
+                egui::Event::Paste(text) => {
+                    if text.contains(['\r', '\n']) {
+                        self.pending_paste = Some(text.replace("\r\n", "\n").replace('\r', "\n"));
+                        break;
+                    }
+                    bytes.extend(paste(&text, mode))
+                }
                 egui::Event::Key {
                     key,
                     modifiers,
@@ -123,7 +155,101 @@ impl Terminal {
         }
         bytes
     }
-    pub fn draw(&mut self, ui: &mut Ui, rect: Rect, cell: egui::Vec2, font: FontId, live: bool) {
+    pub fn insert(&mut self, text: &str) -> Vec<u8> {
+        self.term.selection = None;
+        self.term.scroll_display(Scroll::Bottom);
+        paste(text, *self.term.mode())
+    }
+    pub fn confirm_paste(&mut self, ctx: &egui::Context, host: &str) -> Vec<u8> {
+        let Some(text) = &self.pending_paste else {
+            return vec![];
+        };
+        let m = crate::dialog("confirm-paste").show(ctx, |ui| {
+            ui.set_width(490.);
+            ui.heading("确认粘贴多行内容？");
+            ui.label(format!("目标   {host}"));
+            ui.colored_label(
+                crate::RED,
+                if text.ends_with('\n') {
+                    "末尾有换行，最后一行也可能立即执行。"
+                } else {
+                    "部分命令可能立即执行，请先核对内容。"
+                },
+            );
+            let too_large = text.len() > 1024 * 1024;
+            if too_large {
+                ui.colored_label(crate::RED, "超过 1 MiB，请分段粘贴。");
+            } else {
+                let lines: Vec<_> = text.split('\n').collect();
+                egui::Frame::NONE
+                    .fill(crate::LIGHT)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::both()
+                            .max_height(190.)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, 20., lines.len(), |ui, rows| {
+                                for n in rows {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{:>3}  {}",
+                                                n + 1,
+                                                lines[n]
+                                            ))
+                                            .monospace(),
+                                        )
+                                        .extend(),
+                                    );
+                                }
+                            });
+                    });
+            }
+            ui.horizontal(|ui| {
+                (
+                    ui.button("  取消  ").clicked(),
+                    ui.add_enabled(!too_large, crate::primary("确认粘贴"))
+                        .clicked(),
+                )
+            })
+            .inner
+        });
+        if m.should_close() || m.inner.0 {
+            self.pending_paste = None;
+        } else if m.inner.1
+            && let Some(text) = self.pending_paste.take()
+        {
+            return self.insert(&text);
+        }
+        vec![]
+    }
+    fn select_all(&mut self) {
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(self.term.topmost_line(), Column(0)),
+            Side::Left,
+        );
+        sel.update(
+            Point::new(self.term.bottommost_line(), self.term.last_column()),
+            Side::Right,
+        );
+        self.term.selection = Some(sel);
+    }
+    fn clear(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+        self.term.clear_screen(ClearMode::All);
+        self.term.goto(0, 0);
+        self.invalidate();
+    }
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        cell: egui::Vec2,
+        font: FontId,
+        live: bool,
+        can_paste: bool,
+    ) {
         let response = ui
             .interact(
                 rect,
@@ -131,6 +257,50 @@ impl Terminal {
                 egui::Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::Text);
+        response.context_menu(|ui| {
+            ui.set_min_width(136.);
+            if ui
+                .add_enabled(self.term.selection.is_some(), egui::Button::new("复制"))
+                .clicked()
+            {
+                if let Some(text) = self.term.selection_to_string() {
+                    ui.ctx().copy_text(text);
+                }
+                ui.close();
+            }
+            if ui
+                .add_enabled(can_paste, egui::Button::new("粘贴"))
+                .clicked()
+            {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.close();
+            }
+            if ui.button("全选").clicked() {
+                self.select_all();
+                ui.close();
+            }
+            if ui.button("搜索   Ctrl+Shift+F").clicked() {
+                self.open_search();
+                ui.ctx().request_repaint();
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    !self.term.mode().contains(TermMode::ALT_SCREEN),
+                    egui::Button::new("清屏"),
+                )
+                .clicked()
+            {
+                self.clear();
+                ui.close();
+            }
+            if ui.button("回到底部").clicked() {
+                self.term.scroll_display(Scroll::Bottom);
+                ui.close();
+            }
+        });
         let offset = self.term.grid().display_offset() as i32;
         let point = |pos: egui::Pos2| {
             let v = pos - rect.min;
@@ -177,6 +347,13 @@ impl Terminal {
                 ))
             }
         }
+        let theme = self.replies.1.get();
+        let matches = self
+            .find
+            .as_mut()
+            .map(|f| f.visible(&self.term))
+            .unwrap_or_default();
+        let mut matches = matches.iter().peekable();
         let painter = ui.painter_at(rect);
         let view = self.term.renderable_content();
         let pos = |pt: Point| {
@@ -192,10 +369,23 @@ impl Terminal {
             if flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
             }
-            let mut fg = resolve(c.fg, flags.contains(Flags::BOLD));
-            let mut bg = resolve(c.bg, false);
+            let mut fg = resolve(c.fg, flags.contains(Flags::BOLD), theme);
+            let mut bg = resolve(c.bg, false, theme);
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg)
+            }
+            while matches.peek().is_some_and(|m| *m.end() < item.point) {
+                matches.next();
+            }
+            if let Some(m) = matches.peek()
+                && m.contains(&item.point)
+            {
+                bg = if self.find.as_ref().is_some_and(|f| f.active(m)) {
+                    Color32::from_rgb(255, 154, 63)
+                } else {
+                    Color32::from_rgb(255, 224, 118)
+                };
+                fg = crate::INK;
             }
             if view.selection.is_some_and(|s| s.contains(item.point)) {
                 bg = Color32::from_rgb(48, 88, 140);
@@ -206,7 +396,7 @@ impl Terminal {
                 size.x *= 2.;
             }
             let area = Rect::from_min_size(pos(item.point), size);
-            if bg != BG {
+            if bg != theme.background() {
                 painter.rect_filled(area, 0., bg);
             }
             if flags.contains(Flags::HIDDEN) {
@@ -226,14 +416,18 @@ impl Terminal {
         if live {
             let cursor = Rect::from_min_size(pos(view.cursor.point), cell);
             if view.cursor.shape != CursorShape::Hidden && rect.intersects(cursor) {
-                painter.rect_filled(Rect::from_min_size(cursor.min, vec2(2., cell.y)), 0., FG);
+                painter.rect_filled(
+                    Rect::from_min_size(cursor.min, vec2(2., cell.y)),
+                    0.,
+                    theme.foreground(),
+                );
                 if !self.composition.is_empty() {
                     painter.text(
                         cursor.left_center(),
                         Align2::LEFT_CENTER,
                         &self.composition,
                         font,
-                        Color32::LIGHT_BLUE,
+                        theme.foreground(),
                     );
                 }
             }
@@ -246,6 +440,17 @@ impl Terminal {
                 })
             });
         }
+        if view.display_offset > 0
+            && ui
+                .put(
+                    Rect::from_min_size(rect.right_bottom() - vec2(100., 32.), vec2(100., 30.)),
+                    crate::primary("↓ 回到底部"),
+                )
+                .clicked()
+        {
+            self.term.scroll_display(Scroll::Bottom);
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -254,7 +459,8 @@ fn dimensions((cols, rows): Size) -> TermSize {
 }
 
 fn paste(s: &str, mode: TermMode) -> Vec<u8> {
-    let text = s.replace("\r\n", "\n").replace(['\x1b', '\0'], "");
+    let mut text = s.replace("\r\n", "\n");
+    text.retain(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'));
     if mode.contains(TermMode::BRACKETED_PASTE) {
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
@@ -307,22 +513,26 @@ fn key_bytes(k: Key, m: Modifiers, mode: TermMode) -> Vec<u8> {
     .to_vec()
 }
 
-fn resolve(c: Color, bold: bool) -> Color32 {
+fn resolve(c: Color, bold: bool, theme: Theme) -> Color32 {
     match c {
         Color::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
-        Color::Indexed(n) => palette(n as usize),
-        Color::Named(n) if bold && (n as usize) < 8 => palette(n.to_bright() as usize),
-        Color::Named(n) => palette(n as usize),
+        Color::Indexed(n) => palette(n as usize, theme),
+        Color::Named(n) if bold && (n as usize) < 8 => palette(n.to_bright() as usize, theme),
+        Color::Named(n) => palette(n as usize, theme),
     }
 }
-fn palette(i: usize) -> Color32 {
+fn palette(i: usize, theme: Theme) -> Color32 {
     const BASIC: [u32; 16] = [
         0x161d29, 0xf47883, 0x88d79c, 0xeac474, 0x73adff, 0xc79bef, 0x65cfd3, 0xd4ddea, 0x748195,
         0xff9299, 0xa2efae, 0xffdc87, 0x91c5ff, 0xe1b7ff, 0x88edef, 0xffffff,
     ];
+    const LIGHT: [u32; 16] = [
+        0x1a2433, 0xa42d3c, 0x17633d, 0x895206, 0x1a54ad, 0x733598, 0x086970, 0x68748a, 0x586474,
+        0xbf283c, 0x087337, 0x985606, 0x225bca, 0x834baa, 0x18757f, 0x586679,
+    ];
     match i {
         0..=15 => {
-            let [_, r, g, b] = BASIC[i].to_be_bytes();
+            let [_, r, g, b] = if theme.light() { LIGHT[i] } else { BASIC[i] }.to_be_bytes();
             Color32::from_rgb(r, g, b)
         }
         16..=231 => {
@@ -331,9 +541,9 @@ fn palette(i: usize) -> Color32 {
             Color32::from_rgb(part(v / 36), part(v / 6), part(v))
         }
         232..=255 => Color32::from_gray(8 + 10 * (i - 232) as u8),
-        n if n == NamedColor::Background as usize => BG,
-        259..=266 => palette(i - 259).gamma_multiply(0.7),
-        _ => FG,
+        n if n == NamedColor::Background as usize => theme.background(),
+        259..=266 => palette(i - 259, theme).gamma_multiply(0.7),
+        _ => theme.foreground(),
     }
 }
 
@@ -423,5 +633,36 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c,egui::OutputCommand::CopyText(s) if s=="中文"))
         );
+    }
+
+    #[test]
+    fn selection_clear_palette_and_history_limit() {
+        let mut t = Terminal::new((14, 3));
+        t.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        t.select_all();
+        let output = t.term.selection_to_string().unwrap();
+        assert!(output.starts_with("one\n") && output.contains("five"));
+        t.configure(&Preferences {
+            history: 1,
+            theme: Theme::Paper,
+            ..Default::default()
+        });
+        assert_eq!(t.term.history_size(), 1);
+        t.feed(b"\x1b]11;?\x07");
+        let response = t.replies(&egui::Context::default());
+        assert!(
+            String::from_utf8(response)
+                .unwrap()
+                .contains("f8f8/fafa/fdfd")
+        );
+        t.clear();
+        assert_eq!(t.term.grid()[Line(0)][Column(0)].c, ' ');
+        assert_eq!(t.term.history_size(), 1);
+        assert!(t.term.selection.is_none());
+        t.term.scroll_display(Scroll::Top);
+        assert_eq!(t.insert("df -h"), b"df -h");
+        assert_eq!(t.term.grid().display_offset(), 0);
+        t.feed(b"\x1b[?2004h");
+        assert_eq!(t.insert("df -h"), b"\x1b[200~df -h\x1b[201~");
     }
 }

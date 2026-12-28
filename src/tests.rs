@@ -468,6 +468,24 @@ fn desktop_benchmark() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut store = Store::open(dir.0.join("data")).unwrap();
     loopback(&rt, &mut store, true);
+    store
+        .save_commands(
+            [
+                ("查看磁盘空间", "df -h", "Linux", "按易读单位显示容量", true),
+                ("查看内存", "free -h", "Linux", "内存与交换空间", false),
+                ("查看时间", "date -u", "系统", "UTC", false),
+            ]
+            .into_iter()
+            .map(|(name, text, group, note, favorite)| commands::Command {
+                name: name.into(),
+                text: text.into(),
+                group: group.into(),
+                note: note.into(),
+                favorite,
+            })
+            .collect(),
+        )
+        .unwrap();
     drop(store);
     let exe = dir.0.join("RustSSH-bench.exe");
     std::fs::copy("target/release/rustssh.exe", &exe).unwrap();
@@ -623,4 +641,132 @@ fn monitor_and_sftp_share_session_and_pause_when_hidden() {
     );
     app.perform(&ctx, Action::Monitor);
     assert!(!app.tabs[0].session.as_ref().unwrap().monitor.has_data());
+}
+
+fn ui_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1080., 700.))),
+        events,
+        ..Default::default()
+    };
+    ctx.run_ui(raw, |ui| app.frame(ui)).textures_delta.clear();
+}
+fn press(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn command_inserts_only_into_active_session_and_waits_for_enter() {
+    let dir = storage::tests::Temp::new();
+    let mut app = App::new(dir.open()).unwrap();
+    app.manager.visible = false;
+    let ctx = egui::Context::default();
+    let (profile, _) = loopback(&app.rt, &mut app.store, true);
+    app.store
+        .save_commands(vec![commands::Command {
+            name: "磁盘".into(),
+            text: "df -h".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+    app.start(
+        &ctx,
+        Request {
+            profile,
+            secret: Default::default(),
+        },
+        None,
+    );
+    app.perform(&ctx, Action::Duplicate(1));
+    wait_for(&mut app, &ctx, |a| a.tabs.iter().all(|t| t.live));
+    app.perform(&ctx, Action::Commands);
+    app.perform(&ctx, Action::Fill(0));
+    app.rt.block_on(async {
+        let first = app.tabs[0].session.as_mut().unwrap();
+        first.input.send(b"first".to_vec()).await.unwrap();
+        assert!(matches!(next(first).await,Event::Data(d) if d==b"first"));
+        let second = app.tabs[1].session.as_mut().unwrap();
+        assert!(matches!(next(second).await,Event::Data(d) if d==b"df -h"));
+        second.input.send(b"\r".to_vec()).await.unwrap();
+        assert!(matches!(next(second).await,Event::Data(d) if d==b"\r"));
+    });
+    app.perform(&ctx, Action::Files);
+    assert!(app.commands.open.is_none());
+    assert!(app.tabs[1].session.as_ref().unwrap().files.visible);
+    app.perform(&ctx, Action::Commands);
+    assert!(!app.tabs[1].session.as_ref().unwrap().files.visible);
+    assert_eq!(app.commands.open, Some(2));
+}
+
+#[test]
+fn search_zoom_and_cancelled_paste_do_not_send_input() {
+    use egui::Modifiers as M;
+    let dir = storage::tests::Temp::new();
+    let mut app = App::new(dir.open()).unwrap();
+    app.manager.visible = false;
+    let ctx = egui::Context::default();
+    let (profile, _) = loopback(&app.rt, &mut app.store, true);
+    app.start(
+        &ctx,
+        Request {
+            profile,
+            secret: Default::default(),
+        },
+        None,
+    );
+    wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+    for (key, size) in [
+        (Key::Plus, 17),
+        (Key::Minus, 16),
+        (Key::Minus, 15),
+        (Key::Num0, 16),
+    ] {
+        ui_frame(&mut app, &ctx, vec![press(key, M::CTRL)]);
+        assert_eq!(app.store.settings.terminal.size, size);
+    }
+    ui_frame(&mut app, &ctx, vec![press(Key::F, M::CTRL | M::SHIFT)]);
+    assert!(App::editing(&ctx, 1));
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("needle".into())]);
+    ui_frame(&mut app, &ctx, vec![press(Key::Enter, M::NONE)]);
+    assert!(App::editing(&ctx, 1));
+    ui_frame(&mut app, &ctx, vec![press(Key::Escape, M::NONE)]);
+    assert!(!App::editing(&ctx, 1));
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Paste("one\r\ntwo\r".into()),
+            press(Key::Enter, M::NONE),
+        ],
+    );
+    assert_eq!(
+        app.tabs[0].terminal.pending_paste.as_deref(),
+        Some("one\ntwo\n")
+    );
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![press(Key::Escape, M::NONE)]);
+    assert!(!app.blocked());
+    ui_frame(&mut app, &ctx, vec![egui::Event::Paste("done".into())]);
+    app.rt.block_on(async {
+        let s = app.tabs[0].session.as_mut().unwrap();
+        loop {
+            let Event::Data(d) = next(s).await else {
+                panic!("unexpected disconnect")
+            };
+            if d == b"done" {
+                break;
+            }
+            let response = String::from_utf8(d).unwrap();
+            let (w, h) = response
+                .split_once('x')
+                .unwrap_or_else(|| panic!("unexpected input {response:?}"));
+            assert!(w.parse::<usize>().is_ok() && h.parse::<usize>().is_ok());
+        }
+    });
 }
