@@ -8,7 +8,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Profile {
     pub id: u64,
     pub name: String,
@@ -20,6 +21,29 @@ pub struct Profile {
     pub favorite: bool,
     pub key: Option<String>,
     pub encrypted: Option<Vec<u8>>,
+    pub connect_timeout_secs: u16,
+    pub keepalive_secs: u16,
+    pub auto_reconnect: bool,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            folder: String::new(),
+            host: String::new(),
+            port: 22,
+            user: String::new(),
+            note: String::new(),
+            favorite: false,
+            key: None,
+            encrypted: None,
+            connect_timeout_secs: 12,
+            keepalive_secs: 30,
+            auto_reconnect: false,
+        }
+    }
 }
 
 impl Profile {
@@ -48,6 +72,14 @@ impl Profile {
         );
         ensure!(self.port > 0, "端口应在 1 到 65535 之间");
         ensure!(!self.user.is_empty(), "请输入用户名");
+        ensure!(
+            (3..=120).contains(&self.connect_timeout_secs),
+            "连接超时应在 3 到 120 秒之间"
+        );
+        ensure!(
+            self.keepalive_secs <= 3600,
+            "Keepalive 间隔应在 0 到 3600 秒之间"
+        );
         if self.name.is_empty() {
             self.name = self.host.clone();
         }
@@ -467,5 +499,42 @@ pub mod tests {
         assert_eq!(s.catalog.get(p.id).unwrap().host, "example");
         assert_eq!(s.commands[0].text, "date");
         Ok(())
+    }
+
+    #[test]
+    fn old_profile_data_gets_connection_defaults() -> Result<()> {
+        let old = serde_json::json!({
+            "id": 7,
+            "name": "旧连接",
+            "folder": "",
+            "host": "example.test",
+            "port": 22,
+            "user": "guest",
+            "note": "",
+            "favorite": false,
+            "key": null,
+            "encrypted": null
+        });
+        let profile: Profile = serde_json::from_value(old)?;
+        assert_eq!(profile.connect_timeout_secs, 12);
+        assert_eq!(profile.keepalive_secs, 30);
+        assert!(!profile.auto_reconnect);
+        Ok(())
+    }
+
+    #[test]
+    fn connection_settings_validate_ranges() {
+        let mut profile = Profile {
+            host: "example.test".into(),
+            user: "guest".into(),
+            ..Default::default()
+        };
+        profile.connect_timeout_secs = 2;
+        assert!(profile.validate().is_err());
+        profile.connect_timeout_secs = 12;
+        profile.keepalive_secs = 3601;
+        assert!(profile.validate().is_err());
+        profile.keepalive_secs = 0;
+        assert!(profile.validate().is_ok());
     }
 }

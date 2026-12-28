@@ -52,6 +52,8 @@ pub fn secret_input(ui: &mut Ui, secret: &mut String, hint: &str, focus: bool) {
 struct Editor {
     p: Profile,
     port: String,
+    timeout: String,
+    keepalive: String,
     secret: Zeroizing<String>,
     remember: bool,
     focus: bool,
@@ -61,6 +63,8 @@ impl Editor {
     fn new(p: Profile) -> Self {
         Self {
             port: p.port.to_string(),
+            timeout: p.connect_timeout_secs.to_string(),
+            keepalive: p.keepalive_secs.to_string(),
             remember: p.encrypted.is_some(),
             p,
             secret: Default::default(),
@@ -75,6 +79,16 @@ impl Editor {
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("端口应在 1 到 65535 之间"))?;
+        p.connect_timeout_secs = self
+            .timeout
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("连接超时应为 3 到 120 秒"))?;
+        p.keepalive_secs = self
+            .keepalive
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Keepalive 间隔应为 0 到 3600 秒"))?;
         p.validate()?;
         if p.key.is_some() || !self.remember {
             p.encrypted = None;
@@ -149,6 +163,17 @@ impl Editor {
                     });
                     Self::row(ui, "端口", |ui| {
                         Self::field(ui, "端口", &mut self.port, "22", false)
+                    });
+                    Self::row(ui, "超时", |ui| {
+                        Self::field(ui, "超时", &mut self.timeout, "12 秒", false);
+                        ui.label("连接超时");
+                    });
+                    Self::row(ui, "保活", |ui| {
+                        Self::field(ui, "保活", &mut self.keepalive, "30 秒，0 为关闭", false);
+                        ui.label("Keepalive");
+                    });
+                    Self::row(ui, "", |ui| {
+                        ui.checkbox(&mut p.auto_reconnect, "断线后自动重连（最多 3 次）");
                     });
                     Self::row(ui, "用户名", |ui| {
                         Self::field(ui, "用户名", &mut p.user, "登录用户名", false)

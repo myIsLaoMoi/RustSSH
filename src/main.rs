@@ -272,10 +272,16 @@ impl App {
                     self.scroll = true;
                 }
             }
-            Action::Duplicate(id) | Action::Retry(id) => {
+            Action::Retry(id) => {
+                if let Some(i) = self.index(id) {
+                    let size = self.size;
+                    self.tabs[i].reconnect_now(ctx, self.rt.handle(), size);
+                    self.active = id;
+                }
+            }
+            Action::Duplicate(id) => {
                 let Some(i) = self.index(id) else { return };
                 let t = &self.tabs[i];
-                let replace = matches!(a, Action::Retry(_)) && t.session.is_none();
                 let p = &t.profile;
                 let profile = self
                     .store
@@ -290,7 +296,7 @@ impl App {
                         profile,
                         secret: Default::default(),
                     },
-                    replace.then_some(i),
+                    None,
                 );
             }
             Action::Close(c) => {
@@ -885,6 +891,7 @@ impl eframe::App for App {
         }
         for t in &mut self.tabs {
             t.poll(ctx, &mut self.store, t.id == self.active);
+            t.reconnect_if_due(ctx, self.rt.handle(), self.size);
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {

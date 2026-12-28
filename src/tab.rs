@@ -1,5 +1,6 @@
 use super::*;
 use manager::Request;
+use std::time::{Duration, Instant};
 use storage::{Profile, Store};
 
 struct Verify {
@@ -22,8 +23,29 @@ pub struct Tab {
     error: Option<String>,
     verify: Option<Verify>,
     prompt: Option<Prompt>,
+    reconnect_attempts: u8,
+    retry_at: Option<Instant>,
 }
 impl Tab {
+    fn login(profile: &Profile, secret: Zeroizing<String>) -> Login {
+        Login {
+            host: profile.host.clone(),
+            port: profile.port,
+            user: profile.user.clone(),
+            key: profile.key.clone(),
+            password: secret,
+            connect_timeout_secs: profile.connect_timeout_secs,
+            keepalive_secs: profile.keepalive_secs,
+        }
+    }
+    fn reconnect_login(profile: &Profile) -> Login {
+        let secret = if profile.key.is_none() {
+            profile.password().unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        Self::login(profile, secret)
+    }
     pub fn start(
         id: u64,
         req: Request,
@@ -32,7 +54,7 @@ impl Tab {
         ctx: &egui::Context,
     ) -> Self {
         let Request {
-            mut profile,
+            profile,
             mut secret,
         } = req;
         let mut error = None;
@@ -42,14 +64,7 @@ impl Tab {
                 Err(e) => error = Some(e.to_string()),
             }
         }
-        profile.encrypted = None;
-        let login = Login {
-            host: profile.host.clone(),
-            port: profile.port,
-            user: profile.user.clone(),
-            key: profile.key.clone(),
-            password: secret,
-        };
+        let login = Self::login(&profile, secret);
         Self {
             id,
             profile,
@@ -60,7 +75,65 @@ impl Tab {
             error,
             verify: None,
             prompt: None,
+            reconnect_attempts: 0,
+            retry_at: None,
         }
+    }
+    fn schedule_reconnect(&mut self) {
+        self.session = None;
+        self.live = false;
+        self.verify = None;
+        self.prompt = None;
+        self.error = None;
+        self.reconnect_attempts += 1;
+        let delay = match self.reconnect_attempts {
+            1 => 2,
+            2 => 5,
+            _ => 10,
+        };
+        self.retry_at = Some(Instant::now() + Duration::from_secs(delay));
+        self.status = "连接中断，准备重连";
+    }
+    pub fn reconnect_if_due(
+        &mut self,
+        ctx: &egui::Context,
+        rt: &tokio::runtime::Handle,
+        size: ssh::Size,
+    ) {
+        if self.profile.auto_reconnect
+            && self.reconnect_attempts <= 3
+            && self.retry_at.is_some_and(|at| Instant::now() >= at)
+        {
+            self.retry_at = None;
+            self.status = "正在重连";
+            self.session = Some(Session::start(
+                rt,
+                Self::reconnect_login(&self.profile),
+                size,
+                ctx.clone(),
+            ));
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if self.retry_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+    pub fn reconnect_now(
+        &mut self,
+        ctx: &egui::Context,
+        rt: &tokio::runtime::Handle,
+        size: ssh::Size,
+    ) {
+        self.retry_at = None;
+        self.reconnect_attempts = 0;
+        self.error = None;
+        self.live = false;
+        self.status = "正在重连";
+        self.session = Some(Session::start(
+            rt,
+            Self::reconnect_login(&self.profile),
+            size,
+            ctx.clone(),
+        ));
     }
     pub fn pending(&self) -> bool {
         self.error.is_some()
@@ -97,6 +170,8 @@ impl Tab {
         self.live = false;
         self.verify = None;
         self.prompt = None;
+        self.retry_at = None;
+        self.reconnect_attempts = 0;
         self.status = status;
         self.error = err;
     }
@@ -156,6 +231,8 @@ impl Tab {
                 Ok(Event::Ready) => {
                     self.live = true;
                     self.status = "已连接";
+                    self.retry_at = None;
+                    self.reconnect_attempts = 0;
                     if self.profile.id != 0
                         && store.catalog.recent.first() != Some(&self.profile.id)
                         && let Err(e) = store.update(|c| {
@@ -180,10 +257,20 @@ impl Tab {
                     }
                 }
                 Ok(Event::Closed(Ok(()))) => self.end("远程会话已结束", None),
-                Ok(Event::Closed(Err(e))) => self.end("连接失败", Some(format!("{e:#}"))),
+                Ok(Event::Closed(Err(e))) => {
+                    if self.profile.auto_reconnect && self.reconnect_attempts < 3 {
+                        self.schedule_reconnect();
+                    } else {
+                        self.end("连接失败", Some(format!("{e:#}")));
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.end("连接中断", Some("网络任务已退出".into()))
+                    if self.profile.auto_reconnect && self.reconnect_attempts < 3 {
+                        self.schedule_reconnect();
+                    } else {
+                        self.end("连接中断", Some("网络任务已退出".into()));
+                    }
                 }
             }
         }

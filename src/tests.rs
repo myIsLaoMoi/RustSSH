@@ -209,6 +209,8 @@ async fn fixture_with_key(
             user: "guest".into(),
             password: Zeroizing::new(password.into()),
             port,
+            connect_timeout_secs: 12,
+            keepalive_secs: 30,
         },
         (100, 30),
         egui::Context::default(),
@@ -400,6 +402,7 @@ fn changed_key_blocks_automatic_login() {
     assert!(!attempted.load(Ordering::SeqCst));
     assert!(app.store.catalog.recent.is_empty());
 }
+
 #[test]
 fn independent_tabs_shortcuts_and_confirmation() {
     let dir = storage::tests::Temp::new();

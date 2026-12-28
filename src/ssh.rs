@@ -22,6 +22,8 @@ pub struct Login {
     pub user: String,
     pub key: Option<String>,
     pub password: Zeroizing<String>,
+    pub connect_timeout_secs: u16,
+    pub keepalive_secs: u16,
 }
 
 pub enum Event {
@@ -206,9 +208,11 @@ async fn run(
         None => None,
     };
     let mut config = client::Config::default();
-    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_interval =
+        (login.keepalive_secs > 0).then(|| Duration::from_secs(login.keepalive_secs as u64));
+    let connect_timeout = Duration::from_secs(login.connect_timeout_secs as u64);
     let tcp = timeout(
-        Duration::from_secs(12),
+        connect_timeout,
         tokio::net::TcpStream::connect((login.host.as_str(), login.port)),
     )
     .await
@@ -216,13 +220,13 @@ async fn run(
     .context("无法连接主机")?;
     tcp.set_nodelay(true)?;
     let mut session = timeout(
-        Duration::from_secs(120),
+        connect_timeout.saturating_mul(10),
         client::connect_stream(Arc::new(config), tcp, Handler(events.clone())),
     )
     .await
     .context("SSH 握手或指纹确认超时")?
     .context("SSH 握手失败")?;
-    let mut channel = timeout(Duration::from_secs(20), async {
+    let mut channel = timeout(connect_timeout.saturating_mul(2), async {
         let auth = if let Some(key) = key {
             let hash = session.best_supported_rsa_hash().await?.flatten();
             session
