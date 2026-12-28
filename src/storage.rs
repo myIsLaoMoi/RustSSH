@@ -197,6 +197,9 @@ impl Catalog {
             self.folders.insert(path.to_owned());
         }
     }
+    pub(crate) fn add_import_folder(&mut self, path: &str) {
+        self.add_parents(path);
+    }
     pub fn folder(&mut self, old: &str, new: &str) -> Result<String> {
         let new = folder_path(new)?;
         ensure!(

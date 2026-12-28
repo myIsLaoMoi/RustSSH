@@ -1,6 +1,7 @@
 use crate::{
     INK, LIGHT, QUIET, RED, dialog, primary,
     storage::{Catalog, Profile, Store, inside},
+    transfer,
 };
 use anyhow::{Result, ensure};
 use eframe::egui::{
@@ -298,6 +299,7 @@ pub struct Manager {
     folder: Option<(String, String)>,
     deleting: Option<u64>,
     error: String,
+    notice: String,
 }
 impl Manager {
     pub fn active(&self) -> bool {
@@ -474,6 +476,8 @@ impl Manager {
         }
         let mut action = None;
         let mut close = false;
+        let mut import_connections = false;
+        let mut export_connections = false;
         let mut startup = store.settings.show_manager;
         let modal = dialog("manager").show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 76.).clamp(550., 820.);
@@ -498,6 +502,12 @@ impl Manager {
                 }
                 if ui.button("新建文件夹").clicked() {
                     action = Some(Action::NewFolder);
+                }
+                if ui.button("导入连接").clicked() {
+                    import_connections = true;
+                }
+                if ui.button("导出连接").clicked() {
+                    export_connections = true;
                 }
                 if matches!(self.view, View::Folder(_)) {
                     if ui.button("重命名").clicked() {
@@ -636,6 +646,9 @@ impl Manager {
             if !self.error.is_empty() {
                 ui.colored_label(RED, &self.error);
             }
+            if !self.notice.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(31, 125, 81), &self.notice);
+            }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut startup, "启动时显示");
                 let selected = store.catalog.get(self.selected);
@@ -669,6 +682,43 @@ impl Manager {
                 });
             });
         });
+        if import_connections {
+            self.error.clear();
+            self.notice.clear();
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("RustSSH 连接文件", &["json"])
+                .pick_file()
+            {
+                match std::fs::read(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| transfer::import(store, &bytes))
+                {
+                    Ok(result) => {
+                        self.notice = format!(
+                            "导入完成，新增 {} 条，跳过重复 {} 条",
+                            result.added, result.skipped_duplicates
+                        );
+                    }
+                    Err(error) => self.error = format!("导入失败 · {error:#}"),
+                }
+            }
+        }
+        if export_connections {
+            self.error.clear();
+            self.notice.clear();
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("RustSSH 连接文件", &["json"])
+                .set_file_name("rustssh-connections.json")
+                .save_file()
+            {
+                let result = transfer::export(&store.catalog)
+                    .and_then(|bytes| std::fs::write(path, bytes).map_err(anyhow::Error::from));
+                match result {
+                    Ok(()) => self.notice = "连接和文件夹已导出，密码和主机指纹未包含".into(),
+                    Err(error) => self.error = format!("导出失败 · {error:#}"),
+                }
+            }
+        }
         if startup != store.settings.show_manager
             && let Err(e) = store.startup(startup)
         {

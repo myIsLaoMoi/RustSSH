@@ -13,6 +13,7 @@ mod tab;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32 as Color, FontId, Frame, Key, Layout, Margin, Rect,
