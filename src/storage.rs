@@ -20,6 +20,7 @@ pub struct Profile {
     pub note: String,
     pub favorite: bool,
     pub key: Option<String>,
+    pub agent: bool,
     pub encrypted: Option<Vec<u8>>,
     pub connect_timeout_secs: u16,
     pub keepalive_secs: u16,
@@ -38,6 +39,7 @@ impl Default for Profile {
             note: String::new(),
             favorite: false,
             key: None,
+            agent: false,
             encrypted: None,
             connect_timeout_secs: 12,
             keepalive_secs: 30,
@@ -54,7 +56,10 @@ impl Profile {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
     pub fn same_login(&self, p: &Self) -> bool {
-        self.endpoint() == p.endpoint() && self.user == p.user && self.key == p.key
+        self.endpoint() == p.endpoint()
+            && self.user == p.user
+            && self.key == p.key
+            && self.agent == p.agent
     }
     pub fn validate(&mut self) -> Result<()> {
         self.host = self.host.trim().to_owned();
@@ -73,6 +78,10 @@ impl Profile {
         ensure!(self.port > 0, "端口应在 1 到 65535 之间");
         ensure!(!self.user.is_empty(), "请输入用户名");
         ensure!(
+            !self.agent || self.key.is_none(),
+            "SSH Agent 认证不能同时指定私钥文件"
+        );
+        ensure!(
             (3..=120).contains(&self.connect_timeout_secs),
             "连接超时应在 3 到 120 秒之间"
         );
@@ -85,6 +94,9 @@ impl Profile {
         }
         if let Some(path) = &self.key {
             ensure!(!path.trim().is_empty(), "请选择私钥文件");
+            self.encrypted = None;
+        }
+        if self.agent {
             self.encrypted = None;
         }
         Ok(())
@@ -521,6 +533,7 @@ pub mod tests {
         let profile: Profile = serde_json::from_value(old)?;
         assert_eq!(profile.connect_timeout_secs, 12);
         assert_eq!(profile.keepalive_secs, 30);
+        assert!(!profile.agent);
         assert!(!profile.auto_reconnect);
         Ok(())
     }
@@ -539,5 +552,9 @@ pub mod tests {
         assert!(profile.validate().is_err());
         profile.keepalive_secs = 0;
         assert!(profile.validate().is_ok());
+        profile.agent = true;
+        assert!(profile.validate().is_ok());
+        profile.key = Some("identity".into());
+        assert!(profile.validate().is_err());
     }
 }

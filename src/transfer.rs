@@ -33,6 +33,8 @@ struct PortableProfile {
     favorite: bool,
     #[serde(default)]
     key: Option<String>,
+    #[serde(default)]
+    agent: bool,
     #[serde(default = "default_timeout")]
     connect_timeout_secs: u16,
     #[serde(default = "default_keepalive")]
@@ -62,6 +64,7 @@ impl From<&Profile> for PortableProfile {
             note: p.note.clone(),
             favorite: p.favorite,
             key: p.key.clone(),
+            agent: p.agent,
             connect_timeout_secs: p.connect_timeout_secs,
             keepalive_secs: p.keepalive_secs,
             auto_reconnect: p.auto_reconnect,
@@ -80,6 +83,7 @@ impl PortableProfile {
             note: self.note,
             favorite: self.favorite,
             key: self.key,
+            agent: self.agent,
             connect_timeout_secs: self.connect_timeout_secs,
             keepalive_secs: self.keepalive_secs,
             auto_reconnect: self.auto_reconnect,
@@ -281,5 +285,22 @@ mod tests {
         let bytes = serde_json::to_vec(&document).unwrap();
         assert!(import(&mut store, &bytes).is_err());
         assert!(store.catalog.profiles.is_empty());
+    }
+
+    #[test]
+    fn agent_authentication_mode_survives_export_and_import() {
+        let dir = Temp::new();
+        let mut source = dir.open();
+        let mut profile = sample();
+        profile.agent = true;
+        source.update(|c| c.save(profile)).unwrap();
+        let bytes = export(&source.catalog).unwrap();
+
+        let target_dir = Temp::new();
+        let mut target = target_dir.open();
+        import(&mut target, &bytes).unwrap();
+        assert!(target.catalog.profiles[0].agent);
+        assert!(target.catalog.profiles[0].key.is_none());
+        assert!(target.catalog.profiles[0].encrypted.is_none());
     }
 }

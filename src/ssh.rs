@@ -21,6 +21,7 @@ pub struct Login {
     pub port: u16,
     pub user: String,
     pub key: Option<String>,
+    pub agent: bool,
     pub password: Zeroizing<String>,
     pub connect_timeout_secs: u16,
     pub keepalive_secs: u16,
@@ -222,6 +223,90 @@ async fn load_key(
     }
 }
 
+#[cfg(windows)]
+type AgentClient = russh::keys::agent::client::AgentClient<
+    Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>,
+>;
+
+#[cfg(windows)]
+async fn connect_agent() -> Result<(AgentClient, Vec<russh::keys::agent::AgentIdentity>)> {
+    use russh::keys::agent::client::AgentClient as Client;
+    let mut paths = Vec::new();
+    if let Ok(path) = std::env::var("SSH_AUTH_SOCK")
+        && path.starts_with("\\\\.\\pipe\\")
+    {
+        paths.push(path);
+    }
+    let default_path = r"\\.\pipe\openssh-ssh-agent";
+    if !paths.iter().any(|path| path == default_path) {
+        paths.push(default_path.into());
+    }
+    let mut failures = Vec::new();
+    for path in paths {
+        match Client::connect_named_pipe(&path).await {
+            Ok(mut agent) => match agent.request_identities().await {
+                Ok(identities) if !identities.is_empty() => {
+                    return Ok((agent.dynamic(), identities));
+                }
+                Ok(_) => failures.push(format!("{path} 没有可用密钥")),
+                Err(error) => failures.push(format!("{path} 读取密钥失败：{error}")),
+            },
+            Err(error) => failures.push(format!("{path} 不可用：{error}")),
+        }
+    }
+    match Client::connect_pageant().await {
+        Ok(mut agent) => match agent.request_identities().await {
+            Ok(identities) if !identities.is_empty() => Ok((agent.dynamic(), identities)),
+            Ok(_) => bail!("Pageant 中没有可用密钥"),
+            Err(error) => bail!("读取 Pageant 密钥失败：{error}"),
+        },
+        Err(error) => {
+            failures.push(format!("Pageant 不可用：{error}"));
+            bail!("未找到可用的 Windows SSH Agent。{}", failures.join("；"))
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn authenticate_agent<H: client::Handler>(
+    session: &mut client::Handle<H>,
+    user: &str,
+) -> Result<()> {
+    use russh::keys::agent::AgentIdentity;
+    let (mut agent, identities) = connect_agent().await?;
+    if let Some(binding) = session.agent_session_binding().cloned() {
+        let _ = agent.bind_session(&binding, false).await;
+    }
+    let mut last_error = None;
+    for identity in identities {
+        let result = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                let hash = session.best_supported_rsa_hash().await?.flatten();
+                session
+                    .authenticate_publickey_with(user.to_owned(), key, hash, &mut agent)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                let hash = session.best_supported_rsa_hash().await?.flatten();
+                session
+                    .authenticate_certificate_with(user.to_owned(), certificate, hash, &mut agent)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+        };
+        match result {
+            Ok(auth) if auth.success() => return Ok(()),
+            Ok(_) => (),
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    if let Some(error) = last_error {
+        bail!("SSH Agent 密钥认证失败：{error}")
+    }
+    bail!("服务器未接受 SSH Agent 中的任何密钥")
+}
+
 async fn run(
     mut login: Login,
     mut input: mpsc::Receiver<Vec<u8>>,
@@ -230,7 +315,7 @@ async fn run(
     pipe: crate::files::Pipe,
     sampler: crate::monitor::Service,
 ) -> Result<()> {
-    if login.key.is_none() && login.password.is_empty() {
+    if login.key.is_none() && !login.agent && login.password.is_empty() {
         let (tx, rx) = oneshot::channel();
         events.send(Event::Unlock(tx)).await?;
         login.password = rx.await.context("已取消输入密码")?;
@@ -262,15 +347,22 @@ async fn run(
             let hash = session.best_supported_rsa_hash().await?.flatten();
             session
                 .authenticate_publickey(
-                    login.user,
+                    login.user.clone(),
                     russh::keys::key::PrivateKeyWithHashAlg::new(Arc::new(key), hash),
                 )
                 .await?
+                .success()
+        } else if login.agent {
+            authenticate_agent(&mut session, &login.user).await?;
+            true
         } else {
             let password = std::mem::take(&mut *login.password);
-            session.authenticate_password(login.user, password).await?
+            session
+                .authenticate_password(login.user.clone(), password)
+                .await?
+                .success()
         };
-        if !auth.success() {
+        if !auth {
             bail!("认证失败，请检查用户名、密码或私钥，以及服务器的认证设置")
         }
         let mut ch = session.channel_open_session().await?;

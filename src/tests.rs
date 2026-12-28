@@ -210,6 +210,7 @@ async fn fixture_with_key(
         &tokio::runtime::Handle::current(),
         Login {
             key: keyfile.as_ref().map(|k| k.0.clone()),
+            agent: false,
             host: "127.0.0.1".into(),
             user: "guest".into(),
             password: Zeroizing::new(password.into()),

@@ -36,6 +36,7 @@ impl Tab {
             port: profile.port,
             user: profile.user.clone(),
             key: profile.key.clone(),
+            agent: profile.agent,
             password: secret,
             connect_timeout_secs: profile.connect_timeout_secs,
             keepalive_secs: profile.keepalive_secs,
@@ -71,7 +72,11 @@ impl Tab {
         rt: &tokio::runtime::Handle,
         ctx: &egui::Context,
     ) {
-        if self.profile.encrypted.is_some() && self.profile.key.is_none() && secret.is_empty() {
+        if self.profile.encrypted.is_some()
+            && self.profile.key.is_none()
+            && !self.profile.agent
+            && secret.is_empty()
+        {
             match self.profile.password() {
                 Ok(s) => secret = s,
                 Err(e) => self.error = Some(e.to_string()),

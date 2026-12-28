@@ -91,7 +91,7 @@ impl Editor {
             .parse()
             .map_err(|_| anyhow::anyhow!("Keepalive 间隔应为 0 到 3600 秒"))?;
         p.validate()?;
-        if p.key.is_some() || !self.remember {
+        if p.agent || p.key.is_some() || !self.remember {
             p.encrypted = None;
         } else if !self.secret.is_empty() {
             p.protect(&self.secret)?;
@@ -179,18 +179,37 @@ impl Editor {
                         Self::field(ui, "用户名", &mut p.user, "登录用户名", false)
                     });
                     self.focus = false;
-                    let mut key = p.key.is_some();
+                    let mut mode = if p.agent {
+                        2
+                    } else if p.key.is_some() {
+                        1
+                    } else {
+                        0
+                    };
                     Self::row(ui, "认证", |ui| {
-                        ui.radio_value(&mut key, false, "密码");
-                        ui.radio_value(&mut key, true, "私钥");
+                        ui.radio_value(&mut mode, 0, "密码");
+                        ui.radio_value(&mut mode, 1, "私钥");
+                        ui.radio_value(&mut mode, 2, "SSH Agent");
                     });
-                    if key != p.key.is_some() {
-                        p.key = key.then(String::new);
+                    let current_mode = if p.agent {
+                        2
+                    } else if p.key.is_some() {
+                        1
+                    } else {
+                        0
+                    };
+                    if mode != current_mode {
+                        p.key = (mode == 1).then(String::new);
+                        p.agent = mode == 2;
                         self.remember = false;
                         self.secret = Default::default();
                         clear_secret(ctx);
                     }
-                    if let Some(path) = &mut p.key {
+                    if p.agent {
+                        Self::row(ui, "", |ui| {
+                            ui.label("使用 Windows OpenSSH Agent；也会尝试 Pageant");
+                        });
+                    } else if let Some(path) = &mut p.key {
                         Self::row(ui, "私钥文件", |ui| {
                             if ui.button("浏览…").clicked()
                                 && let Some(f) = choose_key()
