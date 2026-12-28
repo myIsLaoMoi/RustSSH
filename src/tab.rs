@@ -3,6 +3,8 @@ use manager::Request;
 use std::time::{Duration, Instant};
 use storage::{Profile, Store};
 
+const RETRY_SECONDS: [u64; 3] = [2, 5, 10];
+
 struct Verify {
     algorithm: String,
     fingerprint: String,
@@ -23,7 +25,8 @@ pub struct Tab {
     error: Option<String>,
     verify: Option<Verify>,
     prompt: Option<Prompt>,
-    reconnect_attempts: u8,
+    reconnect_attempts: usize,
+    recovery_notice: Option<String>,
     retry_at: Option<Instant>,
 }
 impl Tab {
@@ -38,14 +41,6 @@ impl Tab {
             keepalive_secs: profile.keepalive_secs,
         }
     }
-    fn reconnect_login(profile: &Profile) -> Login {
-        let secret = if profile.key.is_none() {
-            profile.password().unwrap_or_default()
-        } else {
-            Default::default()
-        };
-        Self::login(profile, secret)
-    }
     pub fn start(
         id: u64,
         req: Request,
@@ -53,90 +48,148 @@ impl Tab {
         rt: &tokio::runtime::Handle,
         ctx: &egui::Context,
     ) -> Self {
-        let Request {
-            profile,
-            mut secret,
-        } = req;
-        let mut error = None;
-        if profile.encrypted.is_some() && profile.key.is_none() && secret.is_empty() {
-            match profile.password() {
-                Ok(s) => secret = s,
-                Err(e) => error = Some(e.to_string()),
-            }
-        }
-        let login = Self::login(&profile, secret);
-        Self {
+        let mut tab = Self {
             id,
-            profile,
+            profile: req.profile,
             terminal: Terminal::new(size),
-            session: Some(Session::start(rt, login, size, ctx.clone())),
+            session: None,
             live: false,
             status: "正在连接",
-            error,
+            error: None,
+            recovery_notice: None,
             verify: None,
             prompt: None,
             reconnect_attempts: 0,
             retry_at: None,
+        };
+        tab.connect(req.secret, rt, ctx);
+        tab
+    }
+    fn connect(
+        &mut self,
+        mut secret: Zeroizing<String>,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+    ) {
+        if self.profile.encrypted.is_some() && self.profile.key.is_none() && secret.is_empty() {
+            match self.profile.password() {
+                Ok(s) => secret = s,
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+        // Only the catalog may keep a saved password between attempts.
+        self.profile.encrypted = None;
+        self.session = Some(Session::start(
+            rt,
+            Self::login(&self.profile, secret),
+            self.terminal.size,
+            ctx.clone(),
+        ));
+    }
+    fn refresh_profile(&mut self, store: &Store) {
+        if self.profile.id == 0 {
+            return;
+        }
+        if let Some(p) = store
+            .catalog
+            .get(self.profile.id)
+            .filter(|p| p.same_login(&self.profile))
+        {
+            self.profile = p.clone();
+        } else {
+            self.profile.auto_reconnect = false;
         }
     }
-    fn schedule_reconnect(&mut self) {
-        self.session = None;
-        self.live = false;
-        self.verify = None;
-        self.prompt = None;
-        self.error = None;
-        self.reconnect_attempts += 1;
-        let delay = match self.reconnect_attempts {
-            1 => 2,
-            2 => 5,
-            _ => 10,
-        };
-        self.retry_at = Some(Instant::now() + Duration::from_secs(delay));
-        self.status = "连接中断，准备重连";
+    fn failed(&mut self, error: anyhow::Error, now: Instant) {
+        let attempt = self.reconnect_attempts;
+        if self.profile.auto_reconnect
+            && (self.live || attempt > 0)
+            && self.verify.is_none()
+            && ssh::transport_failure(&error)
+            && let Some(&delay) = RETRY_SECONDS.get(attempt)
+        {
+            self.end("连接中断，准备重连", None);
+            self.reconnect_attempts = attempt + 1;
+            self.retry_at = Some(now + Duration::from_secs(delay));
+        } else if attempt > 0 {
+            self.end(
+                "重连失败",
+                Some(format!(
+                    "第 {attempt} 次自动重连失败，已停止重试。\n{error:#}"
+                )),
+            );
+        } else {
+            self.end(
+                if self.live {
+                    "连接中断"
+                } else {
+                    "连接失败"
+                },
+                Some(format!("{error:#}")),
+            );
+        }
+    }
+    pub fn waiting(&self) -> bool {
+        self.retry_at.is_some()
+    }
+    pub fn countdown(&self) -> Option<String> {
+        let left = self.retry_at?.saturating_duration_since(Instant::now());
+        Some(format!(
+            "{} 秒后重连（{}/{}）",
+            left.as_millis().div_ceil(1000),
+            self.reconnect_attempts,
+            RETRY_SECONDS.len()
+        ))
     }
     pub fn reconnect_if_due(
         &mut self,
         ctx: &egui::Context,
         rt: &tokio::runtime::Handle,
-        size: ssh::Size,
+        store: &Store,
+        now: Instant,
+        active: bool,
     ) {
-        if self.profile.auto_reconnect
-            && self.reconnect_attempts <= 3
-            && self.retry_at.is_some_and(|at| Instant::now() >= at)
-        {
-            self.retry_at = None;
-            self.status = "正在重连";
-            self.session = Some(Session::start(
-                rt,
-                Self::reconnect_login(&self.profile),
-                size,
-                ctx.clone(),
-            ));
-            ctx.request_repaint_after(Duration::from_millis(250));
-        } else if self.retry_at.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        let Some(at) = self.retry_at else { return };
+        if now < at {
+            let left = at - now;
+            ctx.request_repaint_after(if active {
+                left.min(Duration::from_secs(1))
+            } else {
+                left
+            });
+            return;
         }
+        self.reconnect(ctx, rt, store, true);
     }
-    pub fn reconnect_now(
+    pub fn reconnect(
         &mut self,
         ctx: &egui::Context,
         rt: &tokio::runtime::Handle,
-        size: ssh::Size,
+        store: &Store,
+        automatic: bool,
     ) {
+        if self.session.is_some() {
+            return;
+        }
+        self.refresh_profile(store);
+        if automatic && !self.profile.auto_reconnect {
+            self.profile.encrypted = None;
+            self.end("自动重连已取消", None);
+            return;
+        }
+        if !automatic {
+            self.reconnect_attempts = 0;
+        }
         self.retry_at = None;
-        self.reconnect_attempts = 0;
         self.error = None;
-        self.live = false;
         self.status = "正在重连";
-        self.session = Some(Session::start(
-            rt,
-            Self::reconnect_login(&self.profile),
-            size,
-            ctx.clone(),
-        ));
+        self.terminal.new_shell();
+        self.connect(Default::default(), rt, ctx);
+        ctx.request_repaint();
     }
     pub fn pending(&self) -> bool {
         self.error.is_some()
+            || self.recovery_notice.is_some()
             || self.terminal.pending_paste.is_some()
             || self.verify.is_some()
             || self.prompt.is_some()
@@ -145,7 +198,7 @@ impl Tab {
     pub fn dot(&self) -> Color {
         if self.live {
             Color::from_rgb(31, 174, 121)
-        } else if self.session.is_some() {
+        } else if self.session.is_some() || self.waiting() {
             Color::from_rgb(221, 155, 47)
         } else if self.error.is_some() {
             RED
@@ -154,13 +207,11 @@ impl Tab {
         }
     }
     pub fn end(&mut self, status: &'static str, err: Option<String>) {
-        let mut err = err;
         if let Some(s) = &self.session {
             let copies = s.files.recovery_paths();
             if !copies.is_empty() {
-                err = Some(format!(
-                    "{}\n自动回传已停止，请检查本地副本：\n{}",
-                    err.as_deref().unwrap_or(status),
+                self.recovery_notice = Some(format!(
+                    "自动回传已停止，请检查本地副本：\n{}",
                     copies.join("\n")
                 ));
             }
@@ -257,20 +308,10 @@ impl Tab {
                     }
                 }
                 Ok(Event::Closed(Ok(()))) => self.end("远程会话已结束", None),
-                Ok(Event::Closed(Err(e))) => {
-                    if self.profile.auto_reconnect && self.reconnect_attempts < 3 {
-                        self.schedule_reconnect();
-                    } else {
-                        self.end("连接失败", Some(format!("{e:#}")));
-                    }
-                }
+                Ok(Event::Closed(Err(e))) => self.failed(e, Instant::now()),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if self.profile.auto_reconnect && self.reconnect_attempts < 3 {
-                        self.schedule_reconnect();
-                    } else {
-                        self.end("连接中断", Some("网络任务已退出".into()));
-                    }
+                    self.end("连接中断", Some("网络任务已退出".into()));
                 }
             }
         }
@@ -283,7 +324,7 @@ impl Tab {
         {
             let input = s.files.dialog(ctx);
             self.send(input);
-        } else if let Some(error) = &self.error {
+        } else if let Some(error) = self.recovery_notice.as_ref().or(self.error.as_ref()) {
             let m = dialog("error").show(ctx, |ui| {
                 ui.set_width(460.);
                 ui.label(RichText::new(self.profile.label()).color(RED).size(18.));
@@ -294,7 +335,7 @@ impl Tab {
                     });
                 ui.add(primary("关闭")).clicked()
             });
-            if m.inner || m.should_close() {
+            if (m.inner || m.should_close()) && self.recovery_notice.take().is_none() {
                 self.error = None;
             }
         } else if self.live && self.terminal.pending_paste.is_some() {
@@ -365,5 +406,81 @@ impl Tab {
                 self.check(store, v, true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{recovery_app, wait_for};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn recovery_keeps_edit_notice_even_after_login() {
+        let dir = storage::tests::Temp::new();
+        let ctx = egui::Context::default();
+        let mut app = recovery_app(&dir, &ctx, Arc::default());
+        let tab = &mut app.tabs[0];
+        tab.session.as_mut().unwrap().files = files::Panel::with_test_edit();
+        tab.failed(russh::Error::Disconnect.into(), Instant::now());
+        assert!(tab.waiting());
+        tab.reconnect(&ctx, app.rt.handle(), &app.store, false);
+        wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+        let tab = &app.tabs[0];
+        assert!(tab.pending());
+        assert!(
+            tab.recovery_notice
+                .as_ref()
+                .unwrap()
+                .contains("fixture-edit.txt")
+        );
+    }
+
+    #[test]
+    fn recovery_resets_on_success_and_stops_after_three_real_attempts() {
+        let dir = storage::tests::Temp::new();
+        let ctx = egui::Context::default();
+        let offline = Arc::new(AtomicBool::new(false));
+        let mut app = recovery_app(&dir, &ctx, offline.clone());
+        for outage in [false, true] {
+            offline.store(outage, Ordering::SeqCst);
+            app.tabs[0].send(b"fixture-drop-transport".to_vec());
+            for (attempt, seconds) in [2, 5, 10].into_iter().enumerate() {
+                let start = Instant::now();
+                wait_for(&mut app, &ctx, |a| a.tabs[0].session.is_none());
+                let tab = &mut app.tabs[0];
+                assert_eq!(tab.reconnect_attempts, attempt + 1, "{:?}", tab.error);
+                let due = tab.retry_at.unwrap();
+                let delay = Duration::from_secs(seconds);
+                assert!((start + delay..=Instant::now() + delay).contains(&due));
+                tab.reconnect_if_due(
+                    &ctx,
+                    app.rt.handle(),
+                    &app.store,
+                    due - Duration::from_millis(1),
+                    false,
+                );
+                assert!(tab.session.is_none());
+                tab.reconnect_if_due(&ctx, app.rt.handle(), &app.store, due, false);
+                assert!(tab.session.is_some() && !tab.waiting());
+                if !outage {
+                    wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+                    assert_eq!(app.tabs[0].reconnect_attempts, 0);
+                    break;
+                }
+            }
+        }
+        wait_for(&mut app, &ctx, |a| a.tabs[0].session.is_none());
+        let tab = &app.tabs[0];
+        assert!(!tab.waiting());
+        assert!(
+            tab.error
+                .as_deref()
+                .unwrap()
+                .contains("第 3 次自动重连失败")
+        );
     }
 }

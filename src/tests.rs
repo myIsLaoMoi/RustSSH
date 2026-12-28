@@ -138,6 +138,10 @@ impl server::Handler for Echo {
         if Some(id) != self.shell {
             return Ok(());
         }
+        if self.flexible_size && data == b"fixture-drop-transport" {
+            // End the server task without sending the shell's EOF or Close.
+            return Err(russh::Error::Disconnect);
+        }
         if data == b"exit\r" {
             s.eof(id)?;
             s.close(id)
@@ -313,6 +317,15 @@ fn loopback(
     store: &mut Store,
     pin: bool,
 ) -> (storage::Profile, Arc<AtomicBool>) {
+    controlled_loopback(rt, store, pin, Arc::default())
+}
+
+fn controlled_loopback(
+    rt: &tokio::runtime::Runtime,
+    store: &mut Store,
+    pin: bool,
+    offline: Arc<AtomicBool>,
+) -> (storage::Profile, Arc<AtomicBool>) {
     let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
     let port = listener.local_addr().unwrap().port();
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -338,11 +351,16 @@ fn loopback(
     }
     let mut cfg = server::Config::default();
     cfg.keys.push(key);
+    cfg.auth_rejection_time = Duration::ZERO;
     let cfg = Arc::new(cfg);
     let auth = Arc::new(AtomicBool::new(false));
     let attempted = auth.clone();
     rt.spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            if offline.load(Ordering::SeqCst) {
+                drop(stream);
+                continue;
+            }
             let handler = Echo {
                 channels: Default::default(),
                 shell: None,
@@ -364,11 +382,9 @@ fn loopback(
     (p, auth)
 }
 
-fn wait_for(app: &mut App, ctx: &egui::Context, ready: impl Fn(&App) -> bool) {
+pub(super) fn wait_for(app: &mut App, ctx: &egui::Context, ready: impl Fn(&App) -> bool) {
     for _ in 0..500 {
-        for t in &mut app.tabs {
-            t.poll(ctx, &mut app.store, t.id == app.active);
-        }
+        app.poll_sessions(ctx);
         if ready(app) {
             return;
         }
@@ -378,6 +394,127 @@ fn wait_for(app: &mut App, ctx: &egui::Context, ready: impl Fn(&App) -> bool) {
         "sessions timed out: {:?}",
         app.tabs.iter().map(|t| t.status).collect::<Vec<_>>()
     )
+}
+
+pub(super) fn recovery_app(
+    dir: &storage::tests::Temp,
+    ctx: &egui::Context,
+    offline: Arc<AtomicBool>,
+) -> App {
+    let mut app = App::new(dir.open()).unwrap();
+    app.manager.visible = false;
+    let (mut profile, _) = controlled_loopback(&app.rt, &mut app.store, true, offline);
+    profile.auto_reconnect = true;
+    let profile = app.store.update(|c| c.save(profile)).unwrap();
+    app.start(
+        ctx,
+        Request {
+            profile,
+            secret: Default::default(),
+        },
+    );
+    wait_for(&mut app, ctx, |a| a.tabs[0].live);
+    app
+}
+
+#[test]
+fn recovery_after_transport_drop_keeps_history_and_allows_normal_exit() {
+    let dir = storage::tests::Temp::new();
+    let ctx = egui::Context::default();
+    let mut app = recovery_app(&dir, &ctx, Arc::default());
+    let id = app.active;
+    app.tabs[0].send(b"before-drop\r\n".to_vec());
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].terminal.contents().contains("before-drop")
+    });
+    let old = app.tabs[0].session.as_ref().unwrap().input.clone();
+    let start = std::time::Instant::now();
+    app.tabs[0].send(b"fixture-drop-transport".to_vec());
+    wait_for(&mut app, &ctx, |a| !a.tabs[0].live);
+    assert!(app.tabs[0].waiting(), "{}", app.tabs[0].status);
+    assert!(old.is_closed());
+    wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!((app.tabs.len(), app.active, app.tabs[0].id), (1, id, id));
+    app.tabs[0].send(b"after-drop".to_vec());
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].terminal.contents().contains("after-drop")
+    });
+    assert!(app.tabs[0].terminal.contents().contains("before-drop"));
+    app.tabs[0].send(b"exit\r".to_vec());
+    wait_for(&mut app, &ctx, |a| a.tabs[0].session.is_none());
+    assert!(!app.tabs[0].waiting());
+    assert_eq!(app.tabs[0].status, "远程会话已结束");
+    app.perform(&ctx, Action::Retry(id));
+    wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+    assert_eq!((app.tabs.len(), app.active, app.tabs[0].id), (1, id, id));
+    assert!(app.tabs[0].terminal.contents().contains("after-drop"));
+}
+
+#[test]
+fn recovery_cancel_drops_pending_paste_and_forgets_removed_password() {
+    let dir = storage::tests::Temp::new();
+    let ctx = egui::Context::default();
+    let mut app = recovery_app(&dir, &ctx, Arc::default());
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Paste("pending\npaste".into())],
+    );
+    assert!(app.tabs[0].terminal.pending_paste.is_some());
+    app.tabs[0].send(b"fixture-drop-transport".to_vec());
+    wait_for(&mut app, &ctx, |a| !a.tabs[0].live);
+    assert!(app.tabs[0].waiting());
+    assert!(!app.tabs[0].pending());
+    app.perform(&ctx, Action::Close(Close::Disconnect(1)));
+    assert!(!app.tabs[0].waiting());
+    assert!(app.tabs[0].session.is_none());
+    let mut p = app.store.catalog.profiles[0].clone();
+    p.encrypted = None;
+    app.store.update(|c| c.save(p)).unwrap();
+    app.perform(&ctx, Action::Retry(1));
+    wait_for(&mut app, &ctx, |a| a.tabs[0].pending());
+    assert_eq!(app.tabs[0].status, "等待输入凭据");
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![press(Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.tabs[0].waiting());
+    assert!(app.tabs[0].session.is_none());
+}
+
+#[test]
+fn recovery_stops_on_failed_authentication_and_disabled_profile() {
+    let dir = storage::tests::Temp::new();
+    let ctx = egui::Context::default();
+    let mut app = recovery_app(&dir, &ctx, Arc::default());
+    let mut p = app.store.catalog.profiles[0].clone();
+    p.protect("wrong-fixture").unwrap();
+    let mut p = app.store.update(|c| c.save(p)).unwrap();
+    app.tabs[0].send(b"fixture-drop-transport".to_vec());
+    wait_for(&mut app, &ctx, |a| a.tabs[0].waiting());
+    app.tabs[0].reconnect_if_due(
+        &ctx,
+        app.rt.handle(),
+        &app.store,
+        std::time::Instant::now() + Duration::from_secs(3),
+        true,
+    );
+    wait_for(&mut app, &ctx, |a| a.tabs[0].session.is_none());
+    assert_eq!(app.tabs[0].status, "重连失败");
+    assert!(!app.tabs[0].waiting());
+    assert!(app.tabs[0].pending());
+    p.protect("fixture").unwrap();
+    p.auto_reconnect = false;
+    app.store.update(|c| c.save(p)).unwrap();
+    app.perform(&ctx, Action::Retry(1));
+    wait_for(&mut app, &ctx, |a| a.tabs[0].live);
+    app.tabs[0].send(b"fixture-drop-transport".to_vec());
+    wait_for(&mut app, &ctx, |a| !a.tabs[0].live);
+    assert!(!app.tabs[0].waiting());
+    assert_eq!(app.tabs[0].status, "连接中断");
 }
 
 #[test]
@@ -395,7 +532,6 @@ fn changed_key_blocks_automatic_login() {
             profile,
             secret: Default::default(),
         },
-        None,
     );
     wait_for(&mut app, &ctx, |a| a.tabs[0].session.is_none());
     assert_eq!(app.tabs[0].status, "指纹验证失败");
@@ -417,7 +553,6 @@ fn independent_tabs_shortcuts_and_confirmation() {
                 profile,
                 secret: Default::default(),
             },
-            None,
         );
     }
     wait_for(&mut app, &ctx, |a| a.tabs.iter().all(|t| t.live));
@@ -554,7 +689,6 @@ fn files_and_shell_share_authenticated_connection() {
             profile,
             secret: Default::default(),
         },
-        None,
     );
     wait_for(&mut app, &ctx, |a| a.tabs[0].live);
     attempted.store(false, Ordering::SeqCst);
@@ -606,7 +740,6 @@ fn monitor_and_sftp_share_session_and_pause_when_hidden() {
             profile,
             secret: Default::default(),
         },
-        None,
     );
     wait_for(&mut app, &ctx, |a| a.tabs[0].live);
     auth.store(false, Ordering::SeqCst);
@@ -684,7 +817,6 @@ fn command_inserts_only_into_active_session_and_waits_for_enter() {
             profile,
             secret: Default::default(),
         },
-        None,
     );
     app.perform(&ctx, Action::Duplicate(1));
     wait_for(&mut app, &ctx, |a| a.tabs.iter().all(|t| t.live));
@@ -721,7 +853,6 @@ fn search_zoom_and_cancelled_paste_do_not_send_input() {
             profile,
             secret: Default::default(),
         },
-        None,
     );
     wait_for(&mut app, &ctx, |a| a.tabs[0].live);
     for (key, size) in [

@@ -104,6 +104,33 @@ impl Terminal {
         self.invalidate();
         self.parser.advance(&mut self.term, bytes);
     }
+    // Keep the primary grid, but never carry parser state or replies into another shell.
+    pub fn new_shell(&mut self) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.term.swap_alt();
+        }
+        self.term.scroll_display(Scroll::Bottom);
+        let mut grid =
+            alacritty_terminal::grid::Grid::new(self.term.screen_lines(), self.term.columns(), 0);
+        std::mem::swap(self.term.grid_mut(), &mut grid);
+        self.term.reset_state();
+        grid.cursor = Default::default();
+        grid.saved_cursor = Default::default();
+        grid.clear_viewport();
+        *self.term.grid_mut() = grid;
+        self.parser = Processor::new();
+        self.replies.0.borrow_mut().clear();
+        self.composition.clear();
+        self.pending_paste = None;
+        self.invalidate();
+    }
+    #[cfg(test)]
+    pub fn contents(&self) -> String {
+        self.term.bounds_to_string(
+            Point::new(self.term.topmost_line(), Column(0)),
+            Point::new(self.term.bottommost_line(), self.term.last_column()),
+        )
+    }
     pub fn replies(&mut self, ctx: &egui::Context) -> Vec<u8> {
         if let Some(end) = self.parser.sync_timeout().sync_timeout() {
             if end <= Instant::now() {
@@ -601,6 +628,18 @@ mod tests {
         t.feed(b"\x1b[2J\x1b[H\x1b[34;120H#");
         assert_eq!(t.term.grid()[Line(0)][Column(0)].c, ' ');
         assert_eq!(t.term.grid()[Line(33)][Column(119)].c, '#');
+    }
+    #[test]
+    fn recovery_preserves_primary_history_but_resets_terminal_modes() {
+        let mut t = Terminal::new((80, 4));
+        t.feed(b"old\r\n1\r\n2\r\n3\r\nprompt\x1b[?1049heditor\x1b[?2004h\x1b[6n\x1b[");
+        t.new_shell();
+        t.feed(b"new");
+        let text = t.contents();
+        assert!(text.contains("old") && text.contains("prompt") && text.contains("new"));
+        assert!(!text.contains("editor"));
+        assert!(t.replies(&egui::Context::default()).is_empty());
+        assert_eq!(t.insert("text"), b"text");
     }
     #[test]
     fn application_keys_and_paste() {

@@ -134,6 +134,15 @@ impl Panel {
             })
             .collect()
     }
+    #[cfg(test)]
+    pub fn with_test_edit() -> Self {
+        let (mut panel, pipe) = pair(Default::default(), "test".into());
+        panel.enqueue("/config.txt".into(), Work::Edit);
+        pipe.sink
+            .send(Update::Synced(panel.serial, "fixture-edit.txt".into()));
+        panel.poll();
+        panel
+    }
     pub fn pending(&self) -> bool {
         !self.sheets.is_empty()
     }

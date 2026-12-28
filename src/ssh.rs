@@ -26,6 +26,38 @@ pub struct Login {
     pub keepalive_secs: u16,
 }
 
+fn client_config(seconds: u16) -> client::Config {
+    let mut config = client::Config::default();
+    config.keepalive_interval = (seconds != 0).then(|| Duration::from_secs(seconds.into()));
+    config
+}
+
+pub fn transport_failure(error: &anyhow::Error) -> bool {
+    use russh::Error;
+    error.is::<tokio::time::error::Elapsed>()
+        || matches!(
+            error.downcast_ref::<Error>(),
+            Some(
+                Error::Disconnect
+                    | Error::HUP
+                    | Error::ConnectionTimeout
+                    | Error::KeepaliveTimeout
+                    | Error::InactivityTimeout
+                    | Error::SendError
+                    | Error::IO(_)
+            )
+        )
+}
+
+#[test]
+fn keepalive_can_be_disabled_per_connection() {
+    assert_eq!(client_config(0).keepalive_interval, None);
+    assert_eq!(
+        client_config(37).keepalive_interval,
+        Some(Duration::from_secs(37))
+    );
+}
+
 pub enum Event {
     Unlock(oneshot::Sender<Zeroizing<String>>),
     Verify {
@@ -207,9 +239,7 @@ async fn run(
         Some(path) => Some(load_key(path, std::mem::take(&mut login.password), events).await?),
         None => None,
     };
-    let mut config = client::Config::default();
-    config.keepalive_interval =
-        (login.keepalive_secs > 0).then(|| Duration::from_secs(login.keepalive_secs as u64));
+    let config = client_config(login.keepalive_secs);
     let connect_timeout = Duration::from_secs(login.connect_timeout_secs as u64);
     let tcp = timeout(
         connect_timeout,
@@ -217,6 +247,7 @@ async fn run(
     )
     .await
     .context("连接超时")?
+    .map_err(russh::Error::IO)
     .context("无法连接主机")?;
     tcp.set_nodelay(true)?;
     let mut session = timeout(
@@ -267,7 +298,7 @@ async fn run(
                 }
                 Some(ChannelMsg::Eof | ChannelMsg::Close) => break,
                 Some(ChannelMsg::ExitSignal { .. }) => bail!("远程终端异常退出"),
-                None => bail!("SSH 连接已中断"),
+                None => return Err(russh::Error::Disconnect).context("SSH 连接已中断"),
                 _ => (),
             },
             data = input.recv() => match data {

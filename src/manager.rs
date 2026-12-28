@@ -164,13 +164,12 @@ impl Editor {
                     Self::row(ui, "端口", |ui| {
                         Self::field(ui, "端口", &mut self.port, "22", false)
                     });
-                    Self::row(ui, "超时", |ui| {
-                        Self::field(ui, "超时", &mut self.timeout, "12 秒", false);
-                        ui.label("连接超时");
-                    });
-                    Self::row(ui, "保活", |ui| {
-                        Self::field(ui, "保活", &mut self.keepalive, "30 秒，0 为关闭", false);
-                        ui.label("Keepalive");
+                    Self::row(ui, "连接超时", |ui| {
+                        ui.add(TextEdit::singleline(&mut self.timeout).desired_width(48.));
+                        ui.label("秒（3–120）");
+                        ui.label("保活");
+                        ui.add(TextEdit::singleline(&mut self.keepalive).desired_width(48.));
+                        ui.label("秒，0 关闭");
                     });
                     Self::row(ui, "", |ui| {
                         ui.checkbox(&mut p.auto_reconnect, "断线后自动重连（最多 3 次）");
@@ -710,8 +709,17 @@ mod tests {
             assert!(e.prepare(&c).is_err());
         }
         e.port = "22".into();
+        e.timeout = "invalid".into();
+        assert!(e.prepare(&c).is_err());
+        e.timeout = "120".into();
+        e.keepalive = "-1".into();
+        assert!(e.prepare(&c).is_err());
+        e.keepalive = "0".into();
+        e.p.auto_reconnect = true;
         *e.secret = "fixture".into();
         let p = c.save(e.prepare(&c).unwrap()).unwrap();
+        assert_eq!((p.connect_timeout_secs, p.keepalive_secs), (120, 0));
+        assert!(p.auto_reconnect);
         assert!(p.encrypted.is_none());
         assert_eq!((p.host.as_str(), p.user.as_str()), ("example.org", "user"));
         let mut m = Manager {

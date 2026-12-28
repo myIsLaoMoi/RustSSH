@@ -140,16 +140,12 @@ impl App {
     fn current(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active)
     }
-    fn start(&mut self, ctx: &egui::Context, req: Request, replace: Option<usize>) {
+    fn start(&mut self, ctx: &egui::Context, req: Request) {
         self.serial += 1;
         self.active = self.serial;
         let mut t = Tab::start(self.active, req, self.size, self.rt.handle(), ctx);
         t.terminal.configure(&self.store.settings.terminal);
-        if let Some(i) = replace {
-            self.tabs[i] = t;
-        } else {
-            self.tabs.push(t);
-        }
+        self.tabs.push(t);
         self.scroll = true;
         ctx.request_repaint();
     }
@@ -274,9 +270,9 @@ impl App {
             }
             Action::Retry(id) => {
                 if let Some(i) = self.index(id) {
-                    let size = self.size;
-                    self.tabs[i].reconnect_now(ctx, self.rt.handle(), size);
+                    self.tabs[i].reconnect(ctx, self.rt.handle(), &self.store, false);
                     self.active = id;
+                    self.scroll = true;
                 }
             }
             Action::Duplicate(id) => {
@@ -296,7 +292,6 @@ impl App {
                         profile,
                         secret: Default::default(),
                     },
-                    None,
                 );
             }
             Action::Close(c) => {
@@ -433,7 +428,7 @@ impl App {
             }
         } else if self.manager.active() {
             if let Some(req) = self.manager.show(ctx, &mut self.store) {
-                self.start(ctx, req, None);
+                self.start(ctx, req);
             }
         } else if let Some(i) = self.index(self.active) {
             self.tabs[i].dialogs(ctx, &self.store);
@@ -443,7 +438,8 @@ impl App {
         let mut action = None;
         let id = self.active;
         let current = self.current();
-        let idle = current.is_none_or(|t| t.session.is_none());
+        let waiting = current.is_some_and(Tab::waiting);
+        let idle = current.is_none_or(|t| t.session.is_none()) && !waiting;
         egui::Panel::top("toolbar")
             .frame(
                 Frame::NONE
@@ -510,7 +506,13 @@ impl App {
                             action = Some(Action::Duplicate(id));
                         }
                         if ui
-                            .button(if idle { "重新连接" } else { "断开连接" })
+                            .button(if waiting {
+                                "取消重连"
+                            } else if idle {
+                                "重新连接"
+                            } else {
+                                "断开连接"
+                            })
                             .clicked()
                         {
                             action = Some(if idle {
@@ -663,12 +665,14 @@ impl App {
                                         for (label, cmd) in [
                                             ("复制会话", Action::Duplicate(tid)),
                                             (
-                                                if t.session.is_some() {
+                                                if t.waiting() {
+                                                    "取消重连"
+                                                } else if t.session.is_some() {
                                                     "断开连接"
                                                 } else {
                                                     "重新连接"
                                                 },
-                                                if t.session.is_some() {
+                                                if t.session.is_some() || t.waiting() {
                                                     Action::Close(Close::Disconnect(tid))
                                                 } else {
                                                     Action::Retry(tid)
@@ -726,18 +730,35 @@ impl App {
                     t.live && !blocked && !Self::editing(&ctx, t.id),
                     t.live,
                 );
-                if !t.live
-                    && ui
-                        .put(
-                            Rect::from_center_size(
-                                rect.center_bottom() - vec2(0., 25.),
-                                vec2(220., 36.),
-                            ),
+                if !t.live {
+                    let center = rect.center_bottom() - vec2(0., 25.);
+                    let retry = if let Some(countdown) = t.countdown() {
+                        let now = ui
+                            .put(
+                                Rect::from_center_size(center - vec2(50., 0.), vec2(240., 36.)),
+                                primary(&format!("{countdown}  ·  立即重连")),
+                            )
+                            .clicked();
+                        if ui
+                            .put(
+                                Rect::from_center_size(center + vec2(125., 0.), vec2(90., 36.)),
+                                Button::new("取消重连"),
+                            )
+                            .clicked()
+                        {
+                            t.end("自动重连已取消", None);
+                        }
+                        now
+                    } else {
+                        ui.put(
+                            Rect::from_center_size(center, vec2(220., 36.)),
                             primary("会话已结束    ·    重新连接"),
                         )
                         .clicked()
-                {
-                    self.perform(&ctx, Action::Retry(self.active));
+                    };
+                    if retry {
+                        self.perform(&ctx, Action::Retry(self.active));
+                    }
                 }
                 return;
             }
@@ -790,6 +811,21 @@ impl App {
             commands::search_id(),
             terminal::search_id(id),
         ]
+    }
+    fn poll_sessions(&mut self, ctx: &egui::Context) {
+        for t in &mut self.tabs {
+            let active = t.id == self.active;
+            t.poll(ctx, &mut self.store, active);
+            if t.waiting() {
+                t.reconnect_if_due(
+                    ctx,
+                    self.rt.handle(),
+                    &self.store,
+                    std::time::Instant::now(),
+                    active,
+                );
+            }
+        }
     }
     fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -889,10 +925,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.closing = Some(Close::Exit);
         }
-        for t in &mut self.tabs {
-            t.poll(ctx, &mut self.store, t.id == self.active);
-            t.reconnect_if_due(ctx, self.rt.handle(), self.size);
-        }
+        self.poll_sessions(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.frame(ui);
