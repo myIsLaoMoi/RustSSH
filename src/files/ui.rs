@@ -1,8 +1,8 @@
 use super::*;
 use crate::{BLUE, INK, LIGHT, QUIET, RED, dialog, primary};
 use egui::{
-    Align, Align2, Button, Color32, FontId, Key, Layout, Rect, RichText, ScrollArea, Sense,
-    TextEdit, Ui, vec2,
+    Align, Align2, Button, Color32, FontId, Frame, Key, Layout, Margin, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, Ui, vec2,
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -718,39 +718,55 @@ impl Panel {
 
     fn queue(&mut self, ui: &mut Ui) {
         let mut retry = None;
-        ui.horizontal(|ui| {
-            ui.label("单任务限速");
-            egui::ComboBox::from_id_salt(("transfer-rate", &self.endpoint))
-                .selected_text(rate_label(self.transfer_rate))
-                .show_ui(ui, |ui| {
-                    for rate in [
-                        0,
-                        128 * 1024,
-                        512 * 1024,
-                        1024 * 1024,
-                        5 * 1024 * 1024,
-                        10 * 1024 * 1024,
-                    ] {
-                        ui.selectable_value(&mut self.transfer_rate, rate, rate_label(rate));
+        Frame::NONE
+            .fill(LIGHT)
+            .stroke(Stroke::new(1., Color32::from_rgb(226, 232, 240)))
+            .corner_radius(6.)
+            .inner_margin(Margin::symmetric(9, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(BLUE, "传输队列");
+                    ui.separator();
+                    ui.label("单任务限速");
+                    egui::ComboBox::from_id_salt(("transfer-rate", &self.endpoint))
+                        .selected_text(rate_label(self.transfer_rate))
+                        .show_ui(ui, |ui| {
+                            for rate in [
+                                0,
+                                128 * 1024,
+                                512 * 1024,
+                                1024 * 1024,
+                                5 * 1024 * 1024,
+                                10 * 1024 * 1024,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.transfer_rate,
+                                    rate,
+                                    rate_label(rate),
+                                );
+                            }
+                        });
+                    if ui
+                        .button("清理已结束")
+                        .on_hover_text("保留编辑失败的副本记录")
+                        .clicked()
+                    {
+                        self.tasks
+                            .retain(|t| !t.done || (t.failed && t.copy.is_some()));
                     }
+                    if ui.button("取消全部").clicked() {
+                        for j in &self.tasks {
+                            if j.task.work != Work::Edit {
+                                j.task.stop.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.colored_label(QUIET, format!("{} 项任务", self.tasks.len()));
+                    });
                 });
-            if ui
-                .button("清理已结束")
-                .on_hover_text("保留编辑失败的副本记录")
-                .clicked()
-            {
-                self.tasks
-                    .retain(|t| !t.done || (t.failed && t.copy.is_some()));
-            }
-            if ui.button("取消全部传输").clicked() {
-                for j in &self.tasks {
-                    if j.task.work != Work::Edit {
-                        j.task.stop.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-            ui.colored_label(QUIET, "取消后可重试续传，悬停查看完整路径");
-        });
+            });
+        ui.add_space(5.);
         ScrollArea::vertical()
             .id_salt("jobs")
             .auto_shrink([false, false])
@@ -991,6 +1007,7 @@ impl Panel {
         crate::bottom_panel(ui, id).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(6., 3.);
             ui.horizontal(|ui| {
+                ui.colored_label(BLUE, "▣ SFTP");
                 ui.selectable_value(
                     &mut self.show_tasks,
                     false,
@@ -1029,16 +1046,23 @@ impl Panel {
                         .on_hover_text(&self.issue);
                 });
             });
+            ui.separator();
             if self.show_tasks {
                 self.queue(ui);
                 return;
             }
             ui.add_enabled_ui(!self.busy, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("主目录").clicked() {
+                    if ui
+                        .add(Button::new("⌂ 主目录").fill(Color32::from_rgb(235, 242, 252)))
+                        .clicked()
+                    {
                         self.go(".".into());
                     }
-                    if ui.button("上一级").clicked() {
+                    if ui
+                        .add(Button::new("↑ 上一级").fill(Color32::from_rgb(235, 242, 252)))
+                        .clicked()
+                    {
                         self.go(parent(&self.dir).into());
                     }
                     let r = ui.add(
@@ -1047,7 +1071,9 @@ impl Panel {
                             .hint_text("输入远程路径，回车跳转")
                             .desired_width((ui.available_width() - 242.).max(100.)),
                     );
-                    if ui.button("转到").clicked()
+                    if ui
+                        .add(Button::new("转到").fill(Color32::from_rgb(235, 242, 252)))
+                        .clicked()
                         || (r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)))
                     {
                         let path = if self.path.starts_with('/') || self.dir.is_empty() {
@@ -1057,7 +1083,10 @@ impl Panel {
                         };
                         self.go(path);
                     }
-                    if ui.button("刷新").clicked() {
+                    if ui
+                        .add(Button::new("⟳ 刷新").fill(Color32::from_rgb(235, 242, 252)))
+                        .clicked()
+                    {
                         self.refresh();
                     }
                     ui.menu_button("目录联动", |ui| {

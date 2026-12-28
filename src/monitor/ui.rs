@@ -42,9 +42,27 @@ fn detail(ui: &mut Ui, text: impl Into<String>) {
     ui.add(egui::Label::new(RichText::new(&text).size(12.).color(QUIET)).truncate())
         .on_hover_text(text);
 }
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(3.);
+    ui.horizontal(|ui| {
+        ui.colored_label(BLUE, "▌");
+        ui.label(RichText::new(title).strong().color(INK));
+    });
+}
+fn metric(ui: &mut Ui, title: &str, value: String, caption: &str, color: Color32) {
+    Frame::NONE
+        .fill(LIGHT)
+        .corner_radius(6.)
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).size(11.).color(QUIET));
+            ui.label(RichText::new(value).size(17.).strong().color(color));
+            ui.label(RichText::new(caption).size(10.).color(QUIET));
+        });
+}
 type Series = (Color32, fn(&Point) -> Option<f32>);
 fn chart(ui: &mut Ui, history: &VecDeque<Point>, series: &[Series], scale: f32) {
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
     let p = ui.painter_at(r);
     p.rect_filled(r, 4., LIGHT);
     let r = r.shrink(3.);
@@ -96,7 +114,19 @@ impl Panel {
         if let Some([a, b, c]) = s.load {
             detail(ui, format!("负载  {a:.2}   {b:.2}   {c:.2}  (1/5/15 分)"));
         }
-        ui.separator();
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            metric(
+                ui,
+                "CPU",
+                pct(now.cpu),
+                format!("{} 核", s.cores).as_str(),
+                BLUE,
+            );
+            ui.add_space(6.);
+            metric(ui, "内存", pct(now.memory), "当前使用率", PURPLE);
+        });
+        section(ui, "资源趋势");
         line(ui, &format!("CPU  ·  {} 核", s.cores), pct(now.cpu), BLUE);
         chart(ui, &self.history, &[(BLUE, |p| p.cpu)], 1.);
         line(ui, "内存", pct(now.memory), PURPLE);
@@ -114,7 +144,7 @@ impl Panel {
         } else {
             detail(ui, "未获得内存统计");
         }
-        ui.separator();
+        section(ui, "网络流量");
         ui.horizontal(|ui| {
             ui.colored_label(GREEN, format!("收 ↓ {}", rate(now.net, 0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -135,7 +165,7 @@ impl Panel {
             &[(GREEN, |p| Some(p.net?[0])), (BLUE, |p| Some(p.net?[1]))],
             peak,
         );
-        ui.separator();
+        section(ui, "磁盘与分区");
         line(ui, "磁盘读写", String::new(), QUIET);
         detail(
             ui,
