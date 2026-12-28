@@ -6,6 +6,15 @@ use egui::{
 };
 use std::collections::{HashSet, VecDeque};
 
+struct Editor {
+    id: u64,
+    remote: String,
+    path: PathBuf,
+    text: String,
+    language: &'static str,
+    error: Option<String>,
+}
+
 pub(super) fn bytes(n: u64) -> String {
     let mut value = n as f64;
     for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
@@ -86,6 +95,7 @@ pub struct Panel {
     query: Option<std::time::Instant>,
     next_dir: Option<String>,
     dropped: Vec<PathBuf>,
+    editors: Vec<Editor>,
 }
 impl Panel {
     pub(super) fn new(
@@ -118,6 +128,7 @@ impl Panel {
             query: None,
             next_dir: None,
             dropped: Vec::new(),
+            editors: Vec::new(),
         }
     }
     pub fn running(&self) -> usize {
@@ -329,6 +340,26 @@ impl Panel {
                     }
                 }
                 Update::Synced(id, path) => {
+                    if !self.editors.iter().any(|e| e.id == id) {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => {
+                                let remote = self
+                                    .row(id)
+                                    .map(|j| j.task.remote.clone())
+                                    .unwrap_or_default();
+                                let language = language_for(&remote);
+                                self.editors.push(Editor {
+                                    id,
+                                    remote,
+                                    path: path.clone(),
+                                    text,
+                                    language,
+                                    error: None,
+                                });
+                            }
+                            Err(e) => self.issue = format!("打开内置编辑器失败：{e}"),
+                        }
+                    }
                     if let Some(j) = self.row(id) {
                         j.message = if j.copy.is_some() {
                             "已回传 · 监听保存中"
@@ -362,6 +393,7 @@ impl Panel {
                             self.reload = true;
                         }
                     }
+                    self.editors.retain(|e| e.id != id);
                 }
             }
         }
@@ -852,6 +884,7 @@ impl Panel {
                 self.drop_files(files);
             }
         }
+        self.editors_ui(&ctx);
         if !self.visible {
             return false;
         }
@@ -991,6 +1024,180 @@ impl Panel {
         }
         commands
     }
+
+    fn editors_ui(&mut self, ctx: &egui::Context) {
+        for editor in &mut self.editors {
+            let title = format!("编辑 · {} · {}", editor.remote, editor.language);
+            egui::Window::new(title)
+                .id(egui::Id::unique(("remote-editor", editor.id)))
+                .default_size(vec2(760., 520.))
+                .collapsible(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{}  ·  UTF-8  ·  {}",
+                            editor.language,
+                            editor.path.display()
+                        ));
+                        if let Some(err) = &editor.error {
+                            ui.colored_label(RED, err);
+                        } else {
+                            ui.colored_label(QUIET, "修改后自动保存并回传");
+                        }
+                    });
+                    let language = editor.language;
+                    let mut layouter =
+                        move |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                            let mut job = highlight(text.as_str(), language);
+                            job.wrap.max_width = wrap_width;
+                            ui.fonts_mut(|fonts| fonts.layout_job(job))
+                        };
+                    let response = ui.add_sized(
+                        ui.available_size(),
+                        TextEdit::multiline(&mut editor.text)
+                            .font(FontId::monospace(14.))
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .layouter(&mut layouter),
+                    );
+                    if response.changed() {
+                        match std::fs::write(&editor.path, editor.text.as_bytes()) {
+                            Ok(()) => editor.error = None,
+                            Err(e) => editor.error = Some(format!("本地保存失败：{e}")),
+                        }
+                    }
+                });
+        }
+    }
+}
+
+fn language_for(path: &str) -> &'static str {
+    match path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rs" => "Rust",
+        "py" => "Python",
+        "js" | "jsx" => "JavaScript",
+        "ts" | "tsx" => "TypeScript",
+        "json" => "JSON",
+        "toml" => "TOML",
+        "sh" | "bash" => "Shell",
+        "yml" | "yaml" => "YAML",
+        "sql" => "SQL",
+        "html" | "htm" => "HTML",
+        "css" => "CSS",
+        "md" => "Markdown",
+        _ => "纯文本",
+    }
+}
+
+fn highlight(text: &str, language: &str) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    let mono = FontId::monospace(14.);
+    let normal = Color32::from_rgb(220, 224, 232);
+    let keyword = Color32::from_rgb(197, 151, 255);
+    let string = Color32::from_rgb(152, 210, 145);
+    let comment = Color32::from_rgb(128, 145, 157);
+    let number = Color32::from_rgb(240, 184, 122);
+    let keywords: &[&str] = match language {
+        "Rust" => &[
+            "fn", "let", "mut", "pub", "use", "mod", "impl", "struct", "enum", "trait", "async",
+            "await", "match", "if", "else", "loop", "for", "while", "return", "const", "static",
+            "true", "false", "self", "Self",
+        ],
+        "Python" => &[
+            "def", "class", "import", "from", "as", "if", "elif", "else", "for", "while", "return",
+            "async", "await", "with", "try", "except", "True", "False", "None", "pass",
+        ],
+        "JavaScript" | "TypeScript" => &[
+            "const", "let", "var", "function", "class", "import", "from", "export", "default",
+            "async", "await", "return", "if", "else", "new", "true", "false", "null",
+        ],
+        "JSON" => &["true", "false", "null"],
+        "TOML" => &[],
+        "Shell" => &[
+            "if", "then", "else", "fi", "for", "while", "do", "done", "case", "esac", "function",
+            "export", "local",
+        ],
+        "SQL" => &[
+            "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE", "CREATE", "TABLE", "JOIN",
+            "AND", "OR", "NULL", "AS", "ORDER", "BY",
+        ],
+        "HTML" => &["DOCTYPE"],
+        "CSS" => &["important"],
+        "Markdown" => &[],
+        _ => &[],
+    };
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        let (end, color) = if language == "Markdown"
+            && (i == 0 || text.as_bytes().get(i.wrapping_sub(1)) == Some(&b'\n'))
+            && rest.starts_with('#')
+        {
+            (rest.find('\n').unwrap_or(rest.len()), keyword)
+        } else if (rest.starts_with("//") && language != "Shell")
+            || rest.starts_with('#') && matches!(language, "Python" | "Shell" | "TOML" | "YAML")
+            || rest.starts_with("--") && language == "SQL"
+        {
+            (rest.find('\n').unwrap_or(rest.len()), comment)
+        } else if rest.starts_with("/*") {
+            (rest.find("*/").map_or(rest.len(), |n| n + 2), comment)
+        } else if rest.starts_with("<!--") {
+            (rest.find("-->").map_or(rest.len(), |n| n + 3), comment)
+        } else if ch == '"' || ch == '\'' || ch == '`' {
+            let mut escaped = false;
+            let mut end = ch.len_utf8();
+            for c in rest[ch.len_utf8()..].chars() {
+                end += c.len_utf8();
+                if c == ch && !escaped {
+                    break;
+                }
+                escaped = c == '\\' && !escaped;
+                if c != '\\' {
+                    escaped = false;
+                }
+            }
+            (end, string)
+        } else if ch.is_ascii_digit() {
+            let end = rest
+                .char_indices()
+                .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '.' && *c != '_')
+                .map(|(n, _)| n)
+                .unwrap_or(rest.len());
+            (end, number)
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let end = rest
+                .char_indices()
+                .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '_')
+                .map(|(n, _)| n)
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            let is_keyword = keywords.contains(&word)
+                || (language == "SQL" && keywords.contains(&word.to_ascii_uppercase().as_str()));
+            (end, if is_keyword { keyword } else { normal })
+        } else {
+            (ch.len_utf8(), normal)
+        };
+        let end = end.max(ch.len_utf8());
+        job.append(
+            &rest[..end],
+            0.,
+            TextFormat {
+                font_id: mono.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+        i += end;
+    }
+    job
 }
 
 #[cfg(test)]
@@ -1025,6 +1232,30 @@ mod tests {
         panel.poll();
         assert!(
             matches!(panel.sheets.pop_front(),Some(Sheet::Upload(dir,files)) if dir=="/home/demo" && files==[PathBuf::from("other.txt")])
+        );
+    }
+
+    #[test]
+    fn editor_detects_common_languages_and_colors_tokens() {
+        assert_eq!(language_for("/etc/sshd_config.toml"), "TOML");
+        assert_eq!(language_for("/srv/main.rs"), "Rust");
+        assert_eq!(language_for("/srv/data.unknown"), "纯文本");
+        let job = highlight("let value = \"hi\"; // note", "Rust");
+        assert!(job.text.contains("let value = \"hi\"; // note"));
+        assert!(
+            job.sections
+                .iter()
+                .any(|s| s.format.color == Color32::from_rgb(197, 151, 255))
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(|s| s.format.color == Color32::from_rgb(152, 210, 145))
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(|s| s.format.color == Color32::from_rgb(128, 145, 157))
         );
     }
 

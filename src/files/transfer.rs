@@ -352,32 +352,6 @@ async fn download(s: &Sftp, t: &Task, sink: &Sink, path: &Path) -> Result<()> {
 }
 
 const EDIT_LIMIT: u64 = 8 * 1024 * 1024;
-fn open_text(path: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    let wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    // SAFETY: this is a generated absolute .txt path. No shell command or parameters are used.
-    let code = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            windows_sys::core::w!("open"),
-            wide.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    ensure!(
-        code as isize > 32,
-        "无法启动默认 .txt 编辑器，请检查 Windows 文件关联"
-    );
-    Ok(())
-}
 async fn read_edit(s: &Sftp, remote: &str) -> Result<(Attr, Vec<u8>)> {
     let a = s.symlink_metadata(remote).await?;
     ensure!(
@@ -393,6 +367,10 @@ async fn read_edit(s: &Sftp, remote: &str) -> Result<(Attr, Vec<u8>)> {
     ensure!(
         bytes.len() as u64 == a.len() && !bytes.contains(&0),
         "文件已变化或含二进制数据"
+    );
+    ensure!(
+        std::str::from_utf8(&bytes).is_ok(),
+        "内置编辑器目前只支持 UTF-8 文本"
     );
     Ok((a, bytes))
 }
@@ -430,12 +408,7 @@ async fn save_edit(s: &Sftp, t: &Task, previous: &[u8], next: &[u8]) -> Result<(
     }
     result
 }
-async fn edit(
-    s: &Sftp,
-    t: &Task,
-    sink: &Sink,
-    launch_editor: impl FnOnce(&Path) -> Result<()> + Send + 'static,
-) -> Result<()> {
+async fn edit(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
     let mut saved = {
         let _slot = slot(t).await?;
         t.check()?;
@@ -446,8 +419,6 @@ async fn edit(
     fs::write(&path, &saved).await?;
     let mut last = local_info(&path).await?;
     t.check()?;
-    let launch = path.clone();
-    tokio::task::spawn_blocking(move || launch_editor(&launch)).await??;
     // Keep a recoverable copy across network loss, program exit or conflicting saves.
     let dir = dir.keep();
     sink.send(Update::Synced(t.id, path.clone()));
@@ -523,7 +494,7 @@ pub(super) async fn run(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
     };
     let _lease = Lease::claim(target)?;
     if t.work == Work::Edit {
-        return edit(s, t, sink, open_text).await;
+        return edit(s, t, sink).await;
     }
     let _slot = slot(t).await?;
     t.check()?;

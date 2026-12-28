@@ -210,7 +210,7 @@ async fn watch_local_save_sync_and_stop() -> Result<()> {
         Ok::<_, anyhow::Error>(path)
     };
     let (res, path) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(edit(&s, &t, &sink, |_| Ok(())), simulate)
+        tokio::join!(edit(&s, &t, &sink), simulate)
     })
     .await?;
     res?;
