@@ -1165,8 +1165,8 @@ impl Panel {
                             TextEdit::multiline(&mut state.text)
                                 .font(FontId::monospace(14.))
                                 .code_editor()
-                                .background_color(Color32::from_rgb(24, 28, 36))
-                                .text_color(Color32::from_rgb(232, 238, 245))
+                                .background_color(Color32::WHITE)
+                                .text_color(Color32::BLACK)
                                 .desired_width(f32::INFINITY)
                                 .layouter(&mut layouter),
                         );
@@ -1276,11 +1276,11 @@ fn highlight(text: &str, language: &str) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     let mono = FontId::monospace(14.);
-    let normal = Color32::from_rgb(232, 238, 245);
-    let keyword = Color32::from_rgb(197, 151, 255);
-    let string = Color32::from_rgb(152, 210, 145);
-    let comment = Color32::from_rgb(150, 165, 180);
-    let number = Color32::from_rgb(240, 184, 122);
+    let normal = Color32::from_rgb(20, 20, 20);
+    let keyword = Color32::from_rgb(0, 70, 170);
+    let string = Color32::from_rgb(0, 115, 55);
+    let comment = Color32::from_rgb(95, 95, 95);
+    let number = Color32::from_rgb(150, 75, 0);
     let keywords: &[&str] = match language {
         "Rust" => &[
             "fn", "let", "mut", "pub", "use", "mod", "impl", "struct", "enum", "trait", "async",
@@ -1422,17 +1422,17 @@ mod tests {
         assert!(
             job.sections
                 .iter()
-                .any(|s| s.format.color == Color32::from_rgb(197, 151, 255))
+                .any(|s| s.format.color == Color32::from_rgb(0, 70, 170))
         );
         assert!(
             job.sections
                 .iter()
-                .any(|s| s.format.color == Color32::from_rgb(152, 210, 145))
+                .any(|s| s.format.color == Color32::from_rgb(0, 115, 55))
         );
         assert!(
             job.sections
                 .iter()
-                .any(|s| s.format.color == Color32::from_rgb(150, 165, 180))
+                .any(|s| s.format.color == Color32::from_rgb(95, 95, 95))
         );
         assert!(image_name("photo.PNG"));
         assert!(!image_name("photo.txt"));
