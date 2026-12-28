@@ -5,14 +5,31 @@ use egui::{
     TextEdit, Ui, vec2,
 };
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 struct Editor {
     id: u64,
+    state: Arc<Mutex<EditorState>>,
+}
+struct EditorState {
     remote: String,
     path: PathBuf,
     text: String,
     language: &'static str,
     error: Option<String>,
+    closed: bool,
+}
+struct Preview {
+    id: u64,
+    remote: String,
+    state: Arc<Mutex<PreviewState>>,
+}
+struct PreviewState {
+    size: [usize; 2],
+    rgba: Vec<u8>,
+    texture: Option<egui::TextureHandle>,
+    error: Option<String>,
+    closed: bool,
 }
 
 pub(super) fn bytes(n: u64) -> String {
@@ -47,6 +64,7 @@ enum Act {
     Remove,
     Mode,
     Edit,
+    Preview,
     Copy,
     Query,
     Cd,
@@ -96,6 +114,7 @@ pub struct Panel {
     next_dir: Option<String>,
     dropped: Vec<PathBuf>,
     editors: Vec<Editor>,
+    previews: Vec<Preview>,
 }
 impl Panel {
     pub(super) fn new(
@@ -129,6 +148,7 @@ impl Panel {
             next_dir: None,
             dropped: Vec::new(),
             editors: Vec::new(),
+            previews: Vec::new(),
         }
     }
     pub fn running(&self) -> usize {
@@ -350,11 +370,14 @@ impl Panel {
                                 let language = language_for(&remote);
                                 self.editors.push(Editor {
                                     id,
-                                    remote,
-                                    path: path.clone(),
-                                    text,
-                                    language,
-                                    error: None,
+                                    state: Arc::new(Mutex::new(EditorState {
+                                        remote,
+                                        path: path.clone(),
+                                        text,
+                                        language,
+                                        error: None,
+                                        closed: false,
+                                    })),
                                 });
                             }
                             Err(e) => self.issue = format!("打开内置编辑器失败：{e}"),
@@ -371,6 +394,50 @@ impl Panel {
                         j.percent = 1.;
                     }
                     self.reload = true;
+                }
+                Update::Preview(id, bytes) => {
+                    let remote = self
+                        .row(id)
+                        .map(|j| j.task.remote.clone())
+                        .unwrap_or_default();
+                    let state = match image::load_from_memory(&bytes) {
+                        Ok(decoded) => {
+                            let width = decoded.width() as usize;
+                            let height = decoded.height() as usize;
+                            if width
+                                .checked_mul(height)
+                                .is_none_or(|pixels| pixels > 40_000_000)
+                            {
+                                PreviewState {
+                                    size: [0, 0],
+                                    rgba: Vec::new(),
+                                    texture: None,
+                                    error: Some("图片像素超过 4000 万，拒绝预览".into()),
+                                    closed: false,
+                                }
+                            } else {
+                                PreviewState {
+                                    size: [width, height],
+                                    rgba: decoded.to_rgba8().into_raw(),
+                                    texture: None,
+                                    error: None,
+                                    closed: false,
+                                }
+                            }
+                        }
+                        Err(e) => PreviewState {
+                            size: [0, 0],
+                            rgba: Vec::new(),
+                            texture: None,
+                            error: Some(format!("无法预览此文件：{e}")),
+                            closed: false,
+                        },
+                    };
+                    self.previews.push(Preview {
+                        id,
+                        remote,
+                        state: Arc::new(Mutex::new(state)),
+                    });
                 }
                 Update::Finished(id, result) => {
                     self.sheets
@@ -472,6 +539,11 @@ impl Panel {
             Act::Edit if entry.is_none_or(|e| e.attr.is_symlink() || e.attr.is_dir()) => {
                 self.issue = "请选择一个普通文本文件".into();
             }
+            Act::Preview if entry.is_none_or(|e| e.attr.is_symlink() || e.attr.is_dir()) => {
+                self.issue = "请选择一个普通文件".into();
+            }
+            Act::Preview if !first.is_empty() => self.enqueue(first, Work::Preview),
+            Act::Preview => (),
             Act::Remove | Act::Edit if !names.is_empty() => {
                 self.sheets.push_back(Sheet::Confirm(act, names))
             }
@@ -530,7 +602,7 @@ impl Panel {
                         *button = "确认删除";
                     }
                     Act::Edit => {
-                        ui.heading("使用系统默认文本编辑器？");
+                        ui.heading("在内置编辑器中打开？");
                         ui.label("创建本地 .txt 明文副本。保存后自动替换远端文件，检测到远端内容变化时停止回传。");
                         ui.label("替换可能改变所有者、硬链接或 ACL。请先备份重要文件。");
                         ui.colored_label(
@@ -674,6 +746,7 @@ impl Panel {
                             Work::Download(p) => ("下载", Some(p)),
                             Work::Upload(p) => ("上传", Some(p)),
                             Work::Edit => ("编辑", j.copy.as_ref()),
+                            Work::Preview => ("预览", None),
                         };
                         let file = j.task.remote.rsplit('/').next().unwrap_or("");
                         let detail = format!(
@@ -842,6 +915,8 @@ impl Panel {
                         self.selected.insert(e.name.clone());
                         *act = Some(if e.attr.is_dir() || e.attr.is_symlink() {
                             Act::Enter
+                        } else if image_name(&e.name) {
+                            Act::Preview
                         } else {
                             Act::Edit
                         });
@@ -856,6 +931,11 @@ impl Panel {
                             ),
                             ("下载", Act::Download, self.picker.is_none()),
                             ("编辑并自动回传", Act::Edit, one && e.attr.is_regular()),
+                            (
+                                "预览图片",
+                                Act::Preview,
+                                one && e.attr.is_regular() && image_name(&e.name),
+                            ),
                             ("复制完整路径", Act::Copy, true),
                             ("重命名", Act::Rename, one),
                             ("修改权限", Act::Mode, one && !e.attr.is_symlink()),
@@ -1005,6 +1085,16 @@ impl Panel {
                             ("重命名", Act::Rename, n == 1),
                             ("权限", Act::Mode, n == 1),
                             ("编辑", Act::Edit, n == 1),
+                            (
+                                "预览图片",
+                                Act::Preview,
+                                n == 1
+                                    && self
+                                        .selected
+                                        .iter()
+                                        .next()
+                                        .is_some_and(|name| image_name(name)),
+                            ),
                             ("删除", Act::Remove, n > 0),
                         ] {
                             if ui.add_enabled(ok, Button::new(name)).clicked() {
@@ -1026,48 +1116,122 @@ impl Panel {
     }
 
     fn editors_ui(&mut self, ctx: &egui::Context) {
+        let mut close_tasks = Vec::new();
         for editor in &mut self.editors {
-            let title = format!("编辑 · {} · {}", editor.remote, editor.language);
-            egui::Window::new(title)
-                .id(egui::Id::unique(("remote-editor", editor.id)))
-                .default_size(vec2(760., 520.))
-                .collapsible(true)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "{}  ·  UTF-8  ·  {}",
-                            editor.language,
-                            editor.path.display()
-                        ));
-                        if let Some(err) = &editor.error {
-                            ui.colored_label(RED, err);
-                        } else {
-                            ui.colored_label(QUIET, "修改后自动保存并回传");
+            let state = editor.state.clone();
+            let id = egui::ViewportId::from_hash_of((
+                "remote-editor",
+                self.endpoint.as_str(),
+                editor.id,
+            ));
+            let title = {
+                let state = state.lock().unwrap();
+                format!("编辑 · {} · {}", state.remote, state.language)
+            };
+            ctx.show_viewport_deferred(
+                id,
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([780., 560.])
+                    .with_resizable(true),
+                move |ctx, _| {
+                    let mut state = state.lock().unwrap();
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        state.closed = true;
+                        return;
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{}  ·  UTF-8  ·  {}",
+                                state.language,
+                                state.path.display()
+                            ));
+                            if let Some(err) = &state.error {
+                                ui.colored_label(RED, err);
+                            } else {
+                                ui.colored_label(QUIET, "修改后自动保存并回传");
+                            }
+                        });
+                        let language = state.language;
+                        let mut layouter =
+                            move |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+                                let mut job = highlight(text.as_str(), language);
+                                job.wrap.max_width = wrap_width;
+                                ui.fonts_mut(|fonts| fonts.layout_job(job))
+                            };
+                        let response = ui.add_sized(
+                            ui.available_size(),
+                            TextEdit::multiline(&mut state.text)
+                                .font(FontId::monospace(14.))
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .layouter(&mut layouter),
+                        );
+                        if response.changed() {
+                            match std::fs::write(&state.path, state.text.as_bytes()) {
+                                Ok(()) => state.error = None,
+                                Err(e) => state.error = Some(format!("本地保存失败：{e}")),
+                            }
                         }
                     });
-                    let language = editor.language;
-                    let mut layouter =
-                        move |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                            let mut job = highlight(text.as_str(), language);
-                            job.wrap.max_width = wrap_width;
-                            ui.fonts_mut(|fonts| fonts.layout_job(job))
-                        };
-                    let response = ui.add_sized(
-                        ui.available_size(),
-                        TextEdit::multiline(&mut editor.text)
-                            .font(FontId::monospace(14.))
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .layouter(&mut layouter),
-                    );
-                    if response.changed() {
-                        match std::fs::write(&editor.path, editor.text.as_bytes()) {
-                            Ok(()) => editor.error = None,
-                            Err(e) => editor.error = Some(format!("本地保存失败：{e}")),
-                        }
-                    }
-                });
+                },
+            );
+            if editor.state.lock().unwrap().closed {
+                close_tasks.push(editor.id);
+            }
         }
+        for id in close_tasks {
+            if let Some(row) = self.row(id) {
+                row.task
+                    .stop
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.editors
+            .retain(|editor| !editor.state.lock().unwrap().closed);
+
+        for preview in &mut self.previews {
+            let state = preview.state.clone();
+            let id = egui::ViewportId::from_hash_of((
+                "remote-preview",
+                self.endpoint.as_str(),
+                preview.id,
+            ));
+            let title = format!("图片预览 · {}", preview.remote);
+            ctx.show_viewport_deferred(
+                id,
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([820., 620.])
+                    .with_resizable(true),
+                move |ctx, _| {
+                    let mut state = state.lock().unwrap();
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        state.closed = true;
+                        return;
+                    }
+                    if state.texture.is_none() && state.error.is_none() {
+                        let image =
+                            egui::ColorImage::from_rgba_unmultiplied(state.size, &state.rgba);
+                        state.texture = Some(ctx.load_texture(
+                            "remote-image-preview",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(err) = &state.error {
+                            ui.colored_label(RED, err);
+                        } else if let Some(texture) = &state.texture {
+                            ui.label(format!("{} × {}", state.size[0], state.size[1]));
+                            ui.add(egui::Image::new(texture).fit_to_fraction(vec2(1., 1.)));
+                        }
+                    });
+                },
+            );
+        }
+        self.previews.retain(|p| !p.state.lock().unwrap().closed);
     }
 }
 
@@ -1093,6 +1257,17 @@ fn language_for(path: &str) -> &'static str {
         "md" => "Markdown",
         _ => "纯文本",
     }
+}
+
+fn image_name(path: &str) -> bool {
+    matches!(
+        path.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    )
 }
 
 fn highlight(text: &str, language: &str) -> egui::text::LayoutJob {
@@ -1257,6 +1432,8 @@ mod tests {
                 .iter()
                 .any(|s| s.format.color == Color32::from_rgb(128, 145, 157))
         );
+        assert!(image_name("photo.PNG"));
+        assert!(!image_name("photo.txt"));
     }
 
     #[test]

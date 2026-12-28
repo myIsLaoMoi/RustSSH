@@ -352,6 +352,27 @@ async fn download(s: &Sftp, t: &Task, sink: &Sink, path: &Path) -> Result<()> {
 }
 
 const EDIT_LIMIT: u64 = 8 * 1024 * 1024;
+const PREVIEW_LIMIT: u64 = 32 * 1024 * 1024;
+async fn preview(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
+    let a = s.symlink_metadata(&t.remote).await?;
+    ensure!(
+        regular(&a) && a.size.is_some_and(|n| n <= PREVIEW_LIMIT),
+        "图片预览仅支持 32 MiB 以内的普通文件"
+    );
+    let mut data = Vec::new();
+    s.open(&t.remote)
+        .await?
+        .take(PREVIEW_LIMIT + 1)
+        .read_to_end(&mut data)
+        .await?;
+    ensure!(
+        data.len() as u64 == a.len() && data.len() as u64 <= PREVIEW_LIMIT,
+        "预览期间文件发生变化或超过 32 MiB"
+    );
+    t.check()?;
+    sink.send(Update::Preview(t.id, data));
+    Ok(())
+}
 async fn read_edit(s: &Sftp, remote: &str) -> Result<(Attr, Vec<u8>)> {
     let a = s.symlink_metadata(remote).await?;
     ensure!(
@@ -496,12 +517,15 @@ pub(super) async fn run(s: &Sftp, t: &Task, sink: &Sink) -> Result<()> {
     if t.work == Work::Edit {
         return edit(s, t, sink).await;
     }
+    if t.work == Work::Preview {
+        return preview(s, t, sink).await;
+    }
     let _slot = slot(t).await?;
     t.check()?;
     match &t.work {
         Work::Upload(path) => upload(s, t, sink, path).await,
         Work::Download(path) => download(s, t, sink, path).await,
-        Work::Edit => unreachable!(),
+        Work::Edit | Work::Preview => unreachable!(),
     }
 }
 

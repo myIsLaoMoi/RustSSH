@@ -79,6 +79,7 @@ enum Work {
     Upload(PathBuf),
     Download(PathBuf),
     Edit,
+    Preview,
 }
 #[derive(Clone)]
 struct Task {
@@ -103,6 +104,7 @@ enum Update {
     Progress(u64, String, f32),
     Question(u64, String, oneshot::Sender<bool>),
     Synced(u64, PathBuf),
+    Preview(u64, Vec<u8>),
     Finished(u64, Result<()>),
 }
 #[derive(Clone)]
