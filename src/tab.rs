@@ -22,6 +22,7 @@ pub struct Tab {
     pub terminal: Terminal,
     pub live: bool,
     pub status: &'static str,
+    pub startup_command: Option<String>,
     error: Option<String>,
     verify: Option<Verify>,
     prompt: Option<Prompt>,
@@ -56,6 +57,7 @@ impl Tab {
             session: None,
             live: false,
             status: "正在连接",
+            startup_command: None,
             error: None,
             recovery_notice: None,
             verify: None,
@@ -255,6 +257,7 @@ impl Tab {
     }
     pub fn poll(&mut self, ctx: &egui::Context, store: &mut Store, active: bool, visible: bool) {
         let mut budget: usize = if visible { 256 * 1024 } else { 64 * 1024 };
+        let mut startup_command = None;
         if let Some(s) = &mut self.session {
             s.set_visible(visible);
             s.files.poll();
@@ -298,6 +301,7 @@ impl Tab {
                     {
                         self.error = Some(format!("无法更新最近连接记录\n{e}"));
                     }
+                    startup_command = self.startup_command.take();
                 }
                 Ok(Event::Data(bytes)) => {
                     s.files.observe(&bytes);
@@ -322,6 +326,9 @@ impl Tab {
         }
         let bytes = self.terminal.replies(ctx);
         self.send(bytes);
+        if let Some(command) = startup_command {
+            self.send(command.into_bytes());
+        }
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, store: &Store) {
         if let Some(s) = &mut self.session

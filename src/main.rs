@@ -21,6 +21,7 @@ use eframe::egui::{
 };
 use splits::{Axis, Splits};
 use ssh::{Event, Login, Session};
+use std::collections::BTreeSet;
 use terminal::{BG, Terminal};
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
@@ -100,6 +101,103 @@ enum Action {
     Retry(u64),
     Close(Close),
     Move(u64, u64),
+    Batch,
+}
+
+#[derive(Default)]
+struct Batch {
+    open: bool,
+    command: String,
+    selected: BTreeSet<u64>,
+    issue: String,
+}
+
+impl Batch {
+    fn show(
+        &mut self,
+        ctx: &egui::Context,
+        store: &Store,
+    ) -> Option<(Vec<storage::Profile>, String)> {
+        let mut result = None;
+        let modal = dialog("batch-command").show(ctx, |ui| {
+            ui.set_width(620.);
+            ui.heading("批量执行命令");
+            ui.label("选择已保存的连接，命令会在每台服务器的独立标签中执行。");
+            ui.colored_label(
+                QUIET,
+                "当前版本按 POSIX Shell 发送命令，并在输出末尾追加退出码标记。",
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.command)
+                    .hint_text("例如：uname -a")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(8.);
+            egui::ScrollArea::vertical()
+                .max_height(260.)
+                .show(ui, |ui| {
+                    for profile in &store.catalog.profiles {
+                        let mut checked = self.selected.contains(&profile.id);
+                        if ui
+                            .checkbox(
+                                &mut checked,
+                                format!("{}    {}", profile.name, profile.label()),
+                            )
+                            .changed()
+                        {
+                            if checked {
+                                self.selected.insert(profile.id);
+                            } else {
+                                self.selected.remove(&profile.id);
+                            }
+                        }
+                    }
+                    if store.catalog.profiles.is_empty() {
+                        ui.colored_label(QUIET, "暂无已保存连接");
+                    }
+                });
+            if !self.issue.is_empty() {
+                ui.colored_label(RED, &self.issue);
+            }
+            ui.horizontal(|ui| {
+                let cancel = ui.button("取消").clicked();
+                let run = ui
+                    .add_enabled(!self.command.trim().is_empty(), primary("开始执行"))
+                    .clicked();
+                (cancel, run)
+            })
+            .inner
+        });
+        if modal.should_close() || modal.inner.0 {
+            self.open = false;
+            self.issue.clear();
+        } else if modal.inner.1 {
+            let command = self.command.trim().to_owned();
+            let valid = command.len() <= 65_536
+                && !command
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+            if !valid {
+                self.issue = "命令只能是一行普通文本，长度不能超过 64 KiB".into();
+            } else {
+                let profiles = store
+                    .catalog
+                    .profiles
+                    .iter()
+                    .filter(|p| self.selected.contains(&p.id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if profiles.is_empty() {
+                    self.issue = "至少选择一个连接".into();
+                } else {
+                    result = Some((profiles, command));
+                    self.open = false;
+                    self.issue.clear();
+                }
+            }
+        }
+        result
+    }
 }
 
 struct App {
@@ -117,6 +215,7 @@ struct App {
     exiting: bool,
     size: ssh::Size,
     rt: tokio::runtime::Runtime,
+    batch: Batch,
 }
 impl App {
     fn new(store: Store) -> anyhow::Result<Self> {
@@ -142,6 +241,7 @@ impl App {
             exiting: false,
             size: (100, 30),
             rt,
+            batch: Batch::default(),
         })
     }
     fn index(&self, id: u64) -> Option<usize> {
@@ -159,6 +259,26 @@ impl App {
         self.tabs.push(t);
         self.scroll = true;
         ctx.request_repaint();
+    }
+    fn start_batch(
+        &mut self,
+        ctx: &egui::Context,
+        profiles: Vec<storage::Profile>,
+        command: String,
+    ) {
+        let command = format!("{}; printf '\\n[RustSSH exit=%s]\\n' \"$?\"\\r", command);
+        for profile in profiles {
+            self.start(
+                ctx,
+                Request {
+                    profile,
+                    secret: Default::default(),
+                },
+            );
+            if let Some(tab) = self.tabs.last_mut() {
+                tab.startup_command = Some(command.clone());
+            }
+        }
     }
     fn close(&mut self, ctx: &egui::Context, what: Close) {
         match what {
@@ -273,6 +393,10 @@ impl App {
                 }
             }
             Action::Manager => self.manager.visible = true,
+            Action::Batch => {
+                self.batch.open = true;
+                self.manager.visible = false;
+            }
             Action::Select(id) => self.focus(ctx, id),
             Action::Split(axis, existing) => {
                 let source = self.active;
@@ -412,10 +536,15 @@ impl App {
             || self.commands.pending()
             || self.prefs.is_some()
             || self.closing.is_some()
+            || self.batch.open
             || self.current().is_some_and(Tab::pending)
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(c) = self.closing {
+        if self.batch.open {
+            if let Some((profiles, command)) = self.batch.show(ctx, &self.store) {
+                self.start_batch(ctx, profiles, command);
+            }
+        } else if let Some(c) = self.closing {
             let m = dialog("close").show(ctx, |ui| {
                 ui.set_width(360.);
                 let n = self
@@ -515,6 +644,9 @@ impl App {
                     }
                     if ui.button("＋ 新建连接").on_hover_text("Ctrl+N").clicked() {
                         action = Some(Action::New);
+                    }
+                    if ui.button("批量命令").clicked() {
+                        action = Some(Action::Batch);
                     }
                     if current.is_some() {
                         ui.menu_button("分屏", |ui| self.split_menu(ui, &mut action));
