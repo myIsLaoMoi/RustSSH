@@ -4,7 +4,9 @@ mod commands;
 mod files;
 mod manager;
 mod monitor;
+mod panes;
 mod preferences;
+mod splits;
 mod ssh;
 mod storage;
 mod tab;
@@ -16,6 +18,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32 as Color, FontId, Frame, Key, Layout, Margin, Rect,
     RichText, Ui, vec2,
 };
+use splits::{Axis, Splits};
 use ssh::{Event, Login, Session};
 use terminal::{BG, Terminal};
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
@@ -89,6 +92,10 @@ enum Action {
     Monitor,
     Select(u64),
     Duplicate(u64),
+    Split(Axis, Option<u64>),
+    Maximize(u64),
+    Detach(u64),
+    NextPane,
     Retry(u64),
     Close(Close),
     Move(u64, u64),
@@ -96,6 +103,7 @@ enum Action {
 
 struct App {
     tabs: Vec<Tab>,
+    splits: Splits,
     active: u64,
     serial: u64,
     scroll: bool,
@@ -120,6 +128,7 @@ impl App {
         manager.visible = store.settings.show_manager;
         Ok(Self {
             tabs: vec![],
+            splits: Splits::default(),
             active: 0,
             serial: 0,
             scroll: false,
@@ -143,6 +152,7 @@ impl App {
     fn start(&mut self, ctx: &egui::Context, req: Request) {
         self.serial += 1;
         self.active = self.serial;
+        self.splits.maximized = None;
         let mut t = Tab::start(self.active, req, self.size, self.rt.handle(), ctx);
         t.terminal.configure(&self.store.settings.terminal);
         self.tabs.push(t);
@@ -162,9 +172,15 @@ impl App {
             }
             _ => {
                 let old = self.index(self.active).unwrap_or(0);
+                let neighbor = self.splits.next(self.active);
+                self.splits.retain(|id| !what.includes(id));
                 self.tabs.retain(|t| !what.includes(t.id));
                 if self.current().is_none() {
-                    self.active = self.tabs.get(old).or(self.tabs.last()).map_or(0, |t| t.id);
+                    self.active = neighbor
+                        .filter(|id| self.index(*id).is_some())
+                        .unwrap_or_else(|| {
+                            self.tabs.get(old).or(self.tabs.last()).map_or(0, |t| t.id)
+                        });
                     self.scroll = true;
                 }
             }
@@ -256,23 +272,49 @@ impl App {
                 }
             }
             Action::Manager => self.manager.visible = true,
-            Action::Select(id) => {
-                self.active = id;
-                self.scroll = true;
+            Action::Select(id) => self.focus(ctx, id),
+            Action::Split(axis, existing) => {
+                let source = self.active;
+                if self.current().is_none() {
+                    return;
+                }
+                if let Some(id) = existing {
+                    if id == source || self.index(id).is_none() || self.splits.grouped(id) {
+                        return;
+                    }
+                    self.focus(ctx, id);
+                } else {
+                    self.perform(ctx, Action::Duplicate(source));
+                }
+                self.splits.join(source, self.active, axis);
+            }
+            Action::Maximize(id) => {
+                if self.splits.grouped(id) {
+                    let restore = self.splits.maximized == Some(id);
+                    self.focus(ctx, id);
+                    self.splits.maximized = (!restore).then_some(id);
+                }
+            }
+            Action::NextPane => {
+                if let Some(next) = self.splits.next(self.active) {
+                    self.focus(ctx, next);
+                }
+            }
+            Action::Detach(id) => {
+                self.splits.retain(|p| p != id);
+                self.focus(ctx, id);
             }
             Action::Move(id, target) => {
                 if let (Some(from), Some(to)) = (self.index(id), self.index(target)) {
                     let tab = self.tabs.remove(from);
                     self.tabs.insert(to, tab);
-                    self.active = id;
-                    self.scroll = true;
+                    self.focus(ctx, id);
                 }
             }
             Action::Retry(id) => {
                 if let Some(i) = self.index(id) {
                     self.tabs[i].reconnect(ctx, self.rt.handle(), &self.store, false);
-                    self.active = id;
-                    self.scroll = true;
+                    self.focus(ctx, id);
                 }
             }
             Action::Duplicate(id) => {
@@ -322,6 +364,11 @@ impl App {
                 };
                 if m.ctrl && !m.alt {
                     match (key, m.shift) {
+                        (Key::E, true) => return Some(Action::Split(Axis::Columns, None)),
+                        (Key::O, true) => return Some(Action::Split(Axis::Rows, None)),
+                        (Key::M, true) => return Some(Action::Maximize(self.active)),
+                        (Key::J, true) => return Some(Action::NextPane),
+                        (Key::U, true) => return Some(Action::Detach(self.active)),
                         (Key::F, true) => return Some(Action::Find),
                         (Key::Plus | Key::Equals, _) => return Some(Action::Zoom(1)),
                         (Key::Minus, _) => return Some(Action::Zoom(-1)),
@@ -448,12 +495,15 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.available_width() < 760. {
+                    let compact = ui.available_width() < 760.;
+                    if compact {
                         ui.spacing_mut().item_spacing.x = 4.;
                     }
                     let (logo, _) = ui.allocate_exact_size(vec2(30., 30.), egui::Sense::hover());
                     mark(ui.painter(), logo, BLUE, Color::WHITE);
-                    ui.label(RichText::new("RustSSH").size(20.).strong().color(INK));
+                    if !compact {
+                        ui.label(RichText::new("RustSSH").size(20.).strong().color(INK));
+                    }
                     ui.separator();
                     if ui
                         .add(primary("连接管理器"))
@@ -464,6 +514,9 @@ impl App {
                     }
                     if ui.button("＋ 新建连接").on_hover_text("Ctrl+N").clicked() {
                         action = Some(Action::New);
+                    }
+                    if current.is_some() {
+                        ui.menu_button("分屏", |ui| self.split_menu(ui, &mut action));
                     }
                     if let Some(t) = current
                         && t.live
@@ -542,7 +595,7 @@ impl App {
                         .circle_filled(r.center(), 4., current.map_or(QUIET, Tab::dot));
                     ui.colored_label(INK, current.map_or("未连接", |t| t.status));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (w, h) = self.size;
+                        let (w, h) = current.map_or(self.size, |t| t.terminal.size);
                         ui.colored_label(QUIET, format!("{w} × {h}"));
                         ui.separator();
                         ui.colored_label(QUIET, "UTF-8   ·   SSH2");
@@ -638,8 +691,10 @@ impl App {
                                     p.with_clip_rect(body.intersect(ui.clip_rect())).text(
                                         rect.left_center() + vec2(23., 0.),
                                         Align2::LEFT_CENTER,
-                                        if t.session.as_ref().is_some_and(|s| s.files.pending()) {
+                                        if t.pending() {
                                             format!("待确认 · {}", t.profile.name)
+                                        } else if self.splits.grouped(tid) {
+                                            format!("分屏 · {}", t.profile.name)
                                         } else {
                                             t.profile.name.clone()
                                         },
@@ -662,6 +717,21 @@ impl App {
                                         action = Some(Action::Close(Close::One(tid)));
                                     }
                                     resp.context_menu(|ui| {
+                                        if active {
+                                            ui.menu_button("分屏", |ui| {
+                                                self.split_menu(ui, &mut action)
+                                            });
+                                        } else if !self.splits.grouped(tid) {
+                                            for (label, axis) in [
+                                                ("加入当前会话右侧", Axis::Columns),
+                                                ("加入当前会话下方", Axis::Rows),
+                                            ] {
+                                                if ui.button(label).clicked() {
+                                                    action = Some(Action::Split(axis, Some(tid)));
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
                                         for (label, cmd) in [
                                             ("复制会话", Action::Duplicate(tid)),
                                             (
@@ -707,62 +777,12 @@ impl App {
                 f.row_height(&font).ceil() + 2.,
             )
         });
-        self.size = (
-            (rect.width() / cell.x).clamp(10., 800.) as u32,
-            (rect.height() / cell.y).clamp(3., 400.) as u32,
-        );
-        let blocked = self.blocked() || egui::Popup::is_any_open(&ctx);
-        if let Some(i) = self.index(self.active) {
-            let t = &mut self.tabs[i];
-            if t.terminal.size != self.size {
-                t.terminal.resize(self.size);
-                if let Some(s) = &t.session {
-                    let _ = s.size.send(self.size);
-                }
-                ctx.request_repaint();
-            }
-            if t.live || t.session.is_none() {
-                t.terminal.draw(
-                    ui,
-                    rect,
-                    cell,
-                    font,
-                    t.live && !blocked && !Self::editing(&ctx, t.id),
-                    t.live,
-                );
-                if !t.live {
-                    let center = rect.center_bottom() - vec2(0., 25.);
-                    let retry = if let Some(countdown) = t.countdown() {
-                        let now = ui
-                            .put(
-                                Rect::from_center_size(center - vec2(50., 0.), vec2(240., 36.)),
-                                primary(&format!("{countdown}  ·  立即重连")),
-                            )
-                            .clicked();
-                        if ui
-                            .put(
-                                Rect::from_center_size(center + vec2(125., 0.), vec2(90., 36.)),
-                                Button::new("取消重连"),
-                            )
-                            .clicked()
-                        {
-                            t.end("自动重连已取消", None);
-                        }
-                        now
-                    } else {
-                        ui.put(
-                            Rect::from_center_size(center, vec2(220., 36.)),
-                            primary("会话已结束    ·    重新连接"),
-                        )
-                        .clicked()
-                    };
-                    if retry {
-                        self.perform(&ctx, Action::Retry(self.active));
-                    }
-                }
-                return;
-            }
+        self.size = panes::dimensions(rect, cell);
+        if self.current().is_some() {
+            self.draw_panes(ui, rect, cell, font);
+            return;
         }
+        self.splits.visible.clear();
         let center = rect.center() - vec2(0., 12.);
         let p = ui.painter();
         mark(
@@ -771,31 +791,26 @@ impl App {
             Color::from_rgb(30, 49, 77),
             Color::from_rgb(125, 183, 255),
         );
-        let t = self.current();
         p.text(
             center,
             Align2::CENTER_CENTER,
-            t.map_or("连接到服务器", |t| t.status),
+            "连接到服务器",
             FontId::proportional(23.),
             Color::WHITE,
         );
         p.text(
             center + vec2(0., 35.),
             Align2::CENTER_CENTER,
-            t.map_or_else(
-                || "Ctrl+N  新建连接      Ctrl+T  连接管理器".into(),
-                |t| t.profile.label(),
-            ),
+            "Ctrl+N  新建连接      Ctrl+T  连接管理器",
             FontId::proportional(14.),
             Color::from_rgb(157, 175, 202),
         );
-        if t.is_none()
-            && ui
-                .put(
-                    Rect::from_center_size(center + vec2(0., 90.), vec2(176., 38.)),
-                    primary("打开连接管理器"),
-                )
-                .clicked()
+        if ui
+            .put(
+                Rect::from_center_size(center + vec2(0., 90.), vec2(176., 38.)),
+                primary("打开连接管理器"),
+            )
+            .clicked()
         {
             self.manager.visible = true;
         }
@@ -815,14 +830,15 @@ impl App {
     fn poll_sessions(&mut self, ctx: &egui::Context) {
         for t in &mut self.tabs {
             let active = t.id == self.active;
-            t.poll(ctx, &mut self.store, active);
+            let visible = active || self.splits.visible.iter().any(|(id, _)| *id == t.id);
+            t.poll(ctx, &mut self.store, active, visible);
             if t.waiting() {
                 t.reconnect_if_due(
                     ctx,
                     self.rt.handle(),
                     &self.store,
                     std::time::Instant::now(),
-                    active,
+                    visible,
                 );
             }
         }
@@ -831,6 +847,7 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.spacing_mut().item_spacing.y = 0.;
         if ctx.current_pass_index() == 0 && !egui::Popup::is_any_open(&ctx) {
+            self.focus_at_pointer(ui);
             // egui dismisses focused text fields on Escape before frame dispatch.
             // Keep that key (and focus navigation) out of the PTY.
             let editing = ctx.memory(|m| {
@@ -839,6 +856,17 @@ impl App {
                     .any(|id| m.has_focus(*id) || m.had_focus_last_frame(*id))
             });
             if !self.blocked() && !editing {
+                // Consume held session shortcuts before either the UI or the PTY sees them.
+                ctx.input_mut(|i| {
+                    i.events.retain(|event| {
+                        !matches!(event,
+                            egui::Event::Key {
+                                key: Key::E | Key::O | Key::M | Key::J | Key::U | Key::D | Key::W,
+                                repeat: true, pressed: true, modifiers: m, ..
+                            } if m.ctrl && m.shift && !m.alt
+                        )
+                    })
+                });
                 if let Some(a) = self.shortcut(&ctx) {
                     self.perform(&ctx, a);
                 } else if let Some(i) = self.index(self.active) {
@@ -901,13 +929,10 @@ impl App {
         if let Some(a) = action {
             self.perform(&ctx, a);
         }
-        let bg = if self
-            .current()
-            .is_some_and(|t| t.live || t.session.is_none())
-        {
-            self.store.settings.terminal.theme.background()
-        } else {
+        let bg = if self.tabs.is_empty() {
             BG
+        } else {
+            self.store.settings.terminal.theme.background()
         };
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(bg).inner_margin(12))

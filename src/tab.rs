@@ -147,12 +147,12 @@ impl Tab {
         rt: &tokio::runtime::Handle,
         store: &Store,
         now: Instant,
-        active: bool,
+        visible: bool,
     ) {
         let Some(at) = self.retry_at else { return };
         if now < at {
             let left = at - now;
-            ctx.request_repaint_after(if active {
+            ctx.request_repaint_after(if visible {
                 left.min(Duration::from_secs(1))
             } else {
                 left
@@ -248,10 +248,10 @@ impl Tab {
             Err(e) => self.end("指纹验证失败", Some(format!("{e:#}"))),
         }
     }
-    pub fn poll(&mut self, ctx: &egui::Context, store: &mut Store, active: bool) {
-        let mut budget: usize = if active { 256 * 1024 } else { 64 * 1024 };
+    pub fn poll(&mut self, ctx: &egui::Context, store: &mut Store, active: bool, visible: bool) {
+        let mut budget: usize = if visible { 256 * 1024 } else { 64 * 1024 };
         if let Some(s) = &mut self.session {
-            s.set_visible(active);
+            s.set_visible(visible);
             s.files.poll();
             s.monitor.set_active(active);
             s.monitor.poll();
@@ -299,7 +299,7 @@ impl Tab {
                     self.terminal.feed(&bytes);
                     budget = budget.saturating_sub(bytes.len());
                     if budget == 0 {
-                        if active {
+                        if visible {
                             ctx.request_repaint();
                         } else {
                             ctx.request_repaint_after(std::time::Duration::from_millis(20));

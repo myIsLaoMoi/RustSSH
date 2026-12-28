@@ -1,4 +1,5 @@
 use super::*;
+mod splits;
 use russh::{
     Channel, ChannelId, Pty,
     keys::{Algorithm, HashAlg, PrivateKey},
