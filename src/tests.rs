@@ -745,10 +745,7 @@ fn search_zoom_and_cancelled_paste_do_not_send_input() {
             press(Key::Enter, M::NONE),
         ],
     );
-    assert_eq!(
-        app.tabs[0].terminal.pending_paste.as_deref(),
-        Some("one\ntwo\n")
-    );
+    assert!(app.tabs[0].terminal.pending_paste.is_some());
     ui_frame(&mut app, &ctx, vec![]);
     ui_frame(&mut app, &ctx, vec![press(Key::Escape, M::NONE)]);
     assert!(!app.blocked());

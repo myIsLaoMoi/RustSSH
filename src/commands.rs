@@ -104,8 +104,7 @@ impl Library {
                 {
                     action = Some(Action::Files);
                 }
-                ui.selectable_label(true, RichText::new("常用命令").strong())
-                    .clicked();
+                let _ = ui.selectable_label(true, RichText::new("常用命令").strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("收起").clicked() {
                         self.open = None;

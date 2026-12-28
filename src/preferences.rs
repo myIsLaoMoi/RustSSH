@@ -54,7 +54,7 @@ impl Default for Preferences {
     }
 }
 
-pub fn fonts_dir() -> PathBuf {
+fn fonts_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts")
 }
 
@@ -66,15 +66,49 @@ const FONTS: [(&str, &str); 5] = [
     ("Cascadia Code", "CascadiaCode.ttf"),
 ];
 
+fn load_font(path: &std::path::Path) -> Option<egui::FontData> {
+    use std::os::windows::fs::OpenOptionsExt;
+    struct FontFile {
+        map: memmap2::Mmap,
+        _file: std::fs::File,
+    }
+    impl AsRef<[u8]> for FontFile {
+        fn as_ref(&self) -> &[u8] {
+            &self.map
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .ok()?;
+    // SAFETY: Windows disallows conflicting writable opens while the read-only
+    // handle is held. The shared font blob retains the handle for the map's lifetime.
+    match unsafe { memmap2::Mmap::map(&file) } {
+        Ok(map) => Some(egui::FontData::from_blob(
+            std::sync::Arc::new(FontFile { map, _file: file }),
+            0,
+        )),
+        Err(_) => std::fs::read(path).ok().map(egui::FontData::from_owned),
+    }
+}
+
 pub fn install(fonts: &mut egui::FontDefinitions) {
     let dir = fonts_dir();
+    for file in ["msyh.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"] {
+        if let Some(data) = load_font(&dir.join(file)) {
+            fonts.font_data.insert("zh".into(), data.into());
+            for family in fonts.families.values_mut() {
+                family.push("zh".into());
+            }
+            break;
+        }
+    }
     for (name, file) in FONTS {
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+        if let Some(data) = load_font(&dir.join(file)) {
             let mut family = fonts.families[&FontFamily::Monospace].clone();
             family.insert(0, name.into());
-            fonts
-                .font_data
-                .insert(name.into(), egui::FontData::from_owned(bytes).into());
+            fonts.font_data.insert(name.into(), data.into());
             fonts.families.insert(FontFamily::Name(name.into()), family);
         }
     }

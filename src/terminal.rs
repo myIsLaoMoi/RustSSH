@@ -39,6 +39,30 @@ impl EventListener for Replies {
     }
 }
 
+pub struct Preview {
+    text: String,
+    starts: Vec<u32>,
+}
+
+impl Preview {
+    fn new(mut text: String) -> Self {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+        text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+        let mut starts = vec![0];
+        if text.len() <= 1024 * 1024 {
+            starts.extend(text.match_indices('\n').map(|(i, _)| (i + 1) as u32));
+        }
+        Self { text, starts }
+    }
+    fn line(&self, n: usize) -> &str {
+        let end = self
+            .starts
+            .get(n + 1)
+            .map_or(self.text.len(), |i| *i as usize - 1);
+        &self.text[self.starts[n] as usize..end]
+    }
+}
+
 pub struct Terminal {
     term: Term<Replies>,
     parser: Processor,
@@ -46,7 +70,7 @@ pub struct Terminal {
     pub size: Size,
     composition: String,
     find: Option<Box<find::Find>>,
-    pub pending_paste: Option<String>,
+    pub pending_paste: Option<Preview>,
 }
 
 impl Terminal {
@@ -129,7 +153,7 @@ impl Terminal {
                 egui::Event::Text(text) => bytes.extend(text.bytes()),
                 egui::Event::Paste(text) => {
                     if text.contains(['\r', '\n']) {
-                        self.pending_paste = Some(text.replace("\r\n", "\n").replace('\r', "\n"));
+                        self.pending_paste = Some(Preview::new(text));
                         break;
                     }
                     bytes.extend(paste(&text, mode))
@@ -161,9 +185,10 @@ impl Terminal {
         paste(text, *self.term.mode())
     }
     pub fn confirm_paste(&mut self, ctx: &egui::Context, host: &str) -> Vec<u8> {
-        let Some(text) = &self.pending_paste else {
+        let Some(preview) = &self.pending_paste else {
             return vec![];
         };
+        let text = &preview.text;
         let m = crate::dialog("confirm-paste").show(ctx, |ui| {
             ui.set_width(490.);
             ui.heading("确认粘贴多行内容？");
@@ -180,7 +205,6 @@ impl Terminal {
             if too_large {
                 ui.colored_label(crate::RED, "超过 1 MiB，请分段粘贴。");
             } else {
-                let lines: Vec<_> = text.split('\n').collect();
                 egui::Frame::NONE
                     .fill(crate::LIGHT)
                     .inner_margin(8)
@@ -188,14 +212,14 @@ impl Terminal {
                         egui::ScrollArea::both()
                             .max_height(190.)
                             .auto_shrink([false, true])
-                            .show_rows(ui, 20., lines.len(), |ui, rows| {
+                            .show_rows(ui, 20., preview.starts.len(), |ui, rows| {
                                 for n in rows {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(format!(
                                                 "{:>3}  {}",
                                                 n + 1,
-                                                lines[n]
+                                                preview.line(n)
                                             ))
                                             .monospace(),
                                         )
@@ -217,9 +241,9 @@ impl Terminal {
         if m.should_close() || m.inner.0 {
             self.pending_paste = None;
         } else if m.inner.1
-            && let Some(text) = self.pending_paste.take()
+            && let Some(preview) = self.pending_paste.take()
         {
-            return self.insert(&text);
+            return self.insert(&preview.text);
         }
         vec![]
     }
@@ -664,5 +688,55 @@ mod tests {
         assert_eq!(t.term.grid().display_offset(), 0);
         t.feed(b"\x1b[?2004h");
         assert_eq!(t.insert("df -h"), b"\x1b[200~df -h\x1b[201~");
+    }
+
+    #[test]
+    fn multiline_confirmation_sends_preview_once() {
+        let mut terminal = Terminal::new((80, 24));
+        terminal.pending_paste = Some(Preview::new("一\r\n二\r".into()));
+        let preview = terminal.pending_paste.as_ref().unwrap();
+        assert_eq!(
+            [preview.line(0), preview.line(1), preview.line(2)],
+            ["一", "二", ""]
+        );
+        let ctx = egui::Context::default();
+        let mut sent = Vec::new();
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1080., 700.))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                sent.extend(terminal.confirm_paste(ui.ctx(), "test"));
+            });
+            output.textures_delta.clear();
+            output
+        };
+        frame(vec![]);
+        let out = frame(vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "确认粘贴" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(sent, "一\r二\r".as_bytes());
+        assert!(terminal.pending_paste.is_none());
     }
 }

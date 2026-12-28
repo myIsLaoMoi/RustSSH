@@ -920,42 +920,6 @@ fn configure(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Light);
     let mut fonts = egui::FontDefinitions::default();
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    let dir = preferences::fonts_dir();
-    for name in ["msyh.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"] {
-        // System fonts are large. Deny writers while the mapped view is in use.
-        use std::os::windows::fs::OpenOptionsExt;
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(dir.join(name))
-        {
-            // SAFETY: the read-only view retains the non-writable file handle, and
-            // Windows disallows conflicting writable opens while it is held.
-            struct FontFile {
-                map: memmap2::Mmap,
-                _file: std::fs::File,
-            }
-            impl AsRef<[u8]> for FontFile {
-                fn as_ref(&self) -> &[u8] {
-                    &self.map
-                }
-            }
-            let data = match unsafe { memmap2::Mmap::map(&file) } {
-                Ok(map) => {
-                    egui::FontData::from_blob(std::sync::Arc::new(FontFile { map, _file: file }), 0)
-                }
-                Err(_) => match std::fs::read(dir.join(name)) {
-                    Ok(bytes) => egui::FontData::from_owned(bytes),
-                    Err(_) => continue,
-                },
-            };
-            fonts.font_data.insert("zh".into(), data.into());
-            for family in fonts.families.values_mut() {
-                family.push("zh".into());
-            }
-            break;
-        }
-    }
     preferences::install(&mut fonts);
     ctx.set_fonts(fonts);
     ctx.global_style_mut(|s| {
