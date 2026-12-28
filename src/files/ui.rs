@@ -102,6 +102,7 @@ pub struct Panel {
     anchor: Option<usize>,
     hidden: bool,
     show_tasks: bool,
+    transfer_rate: u64,
     tasks: Vec<Row>,
     serial: u64,
     sheets: VecDeque<Sheet>,
@@ -136,6 +137,7 @@ impl Panel {
             anchor: None,
             hidden: false,
             show_tasks: false,
+            transfer_rate: 0,
             tasks: vec![],
             serial: 0,
             sheets: VecDeque::new(),
@@ -234,6 +236,7 @@ impl Panel {
             endpoint: self.endpoint.clone(),
             remote,
             work,
+            rate_limit: self.transfer_rate,
             stop: Arc::new(AtomicBool::new(false)),
         };
         self.tasks.push(Row {
@@ -716,6 +719,21 @@ impl Panel {
     fn queue(&mut self, ui: &mut Ui) {
         let mut retry = None;
         ui.horizontal(|ui| {
+            ui.label("单任务限速");
+            egui::ComboBox::from_id_salt(("transfer-rate", &self.endpoint))
+                .selected_text(rate_label(self.transfer_rate))
+                .show_ui(ui, |ui| {
+                    for rate in [
+                        0,
+                        128 * 1024,
+                        512 * 1024,
+                        1024 * 1024,
+                        5 * 1024 * 1024,
+                        10 * 1024 * 1024,
+                    ] {
+                        ui.selectable_value(&mut self.transfer_rate, rate, rate_label(rate));
+                    }
+                });
             if ui
                 .button("清理已结束")
                 .on_hover_text("保留编辑失败的副本记录")
@@ -1234,6 +1252,14 @@ impl Panel {
             );
         }
         self.previews.retain(|p| !p.state.lock().unwrap().closed);
+    }
+}
+
+fn rate_label(rate: u64) -> String {
+    if rate == 0 {
+        "不限速".into()
+    } else {
+        format!("{}/s", bytes(rate))
     }
 }
 

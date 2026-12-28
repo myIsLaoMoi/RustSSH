@@ -10,6 +10,7 @@ fn job(path: &str, work: Work) -> Task {
         remote: path.into(),
         work,
         endpoint: "test".into(),
+        rate_limit: 0,
         stop: Default::default(),
     }
 }

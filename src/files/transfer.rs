@@ -108,6 +108,20 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         ensure!(n != 0, "源文件提前结束");
         dst.write_all(&buf[..n]).await?;
         offset += n as u64;
+        if task.rate_limit > 0 {
+            let transferred = offset.saturating_sub(start);
+            let expected = Duration::from_secs_f64(transferred as f64 / task.rate_limit as f64);
+            let elapsed = begin.elapsed();
+            if expected > elapsed {
+                let mut remaining = expected - elapsed;
+                while !remaining.is_zero() {
+                    task.check()?;
+                    let pause = remaining.min(Duration::from_millis(100));
+                    tokio::time::sleep(pause).await;
+                    remaining = expected.saturating_sub(begin.elapsed());
+                }
+            }
+        }
         if tick.elapsed() >= Duration::from_millis(160) || offset == total {
             let speed = ((offset - start) as f64 / begin.elapsed().as_secs_f64().max(0.001)) as u64;
             sink.send(Update::Progress(

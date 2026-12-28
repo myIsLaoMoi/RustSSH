@@ -87,6 +87,8 @@ struct Task {
     remote: String,
     endpoint: String,
     work: Work,
+    /// Maximum payload rate for this task in bytes per second. Zero means unlimited.
+    rate_limit: u64,
     stop: Arc<AtomicBool>,
 }
 impl Task {
