@@ -79,7 +79,14 @@ impl Node {
             }
         }
     }
-    fn layout(&mut self, ui: &Ui, rect: Rect, key: egui::Id, out: &mut Vec<(u64, Rect)>) {
+    fn layout(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        key: egui::Id,
+        out: &mut Vec<(u64, Rect)>,
+        light: bool,
+    ) {
         match self {
             Self::Pane(id) => out.push((*id, rect)),
             Self::Pair {
@@ -126,8 +133,10 @@ impl Node {
                     0.,
                     if hot {
                         crate::BLUE
+                    } else if light {
+                        crate::palette::BORDER
                     } else {
-                        Color32::from_rgb(53, 69, 89)
+                        Color32::from_white_alpha(37)
                     },
                 );
                 p.rect_filled(
@@ -135,16 +144,18 @@ impl Node {
                     1.,
                     if hot {
                         Color32::WHITE
+                    } else if light {
+                        crate::QUIET
                     } else {
-                        Color32::from_rgb(139, 159, 181)
+                        crate::palette::NIGHT_QUIET
                     },
                 );
                 let mut a = rect;
                 let mut b = rect;
                 a.max[d] = gap.min[d];
                 b.min[d] = gap.max[d];
-                children[0].layout(ui, a, key.with(0), out);
-                children[1].layout(ui, b, key.with(1), out);
+                children[0].layout(ui, a, key.with(0), out, light);
+                children[1].layout(ui, b, key.with(1), out, light);
             }
         }
     }
@@ -188,12 +199,18 @@ impl Splits {
         }
         self.visible.retain(|(id, _)| keep(*id));
     }
-    pub fn layout(&mut self, ui: &Ui, id: u64, rect: Rect) -> bool {
+    pub fn layout(&mut self, ui: &Ui, id: u64, rect: Rect, light: bool) -> bool {
         self.visible.clear();
         if let Some(root) = self.groups.iter_mut().find(|n| n.contains(id)) {
             let min = root.minimum();
             if self.maximized != Some(id) && rect.width() >= min.x && rect.height() >= min.y {
-                root.layout(ui, rect, ui.scope_id().with("divider"), &mut self.visible);
+                root.layout(
+                    ui,
+                    rect,
+                    ui.scope_id().with("divider"),
+                    &mut self.visible,
+                    light,
+                );
             } else {
                 self.visible.push((id, rect));
             }

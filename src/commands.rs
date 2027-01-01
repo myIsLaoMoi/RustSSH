@@ -1,4 +1,7 @@
-use crate::{Action, BLUE, INK, LIGHT, QUIET, RED, Store, bottom_panel, dialog, primary};
+use crate::{
+    Action, BLUE, INK, QUIET, RED, Store, danger, dialog, dialog_actions, palette, primary,
+    widgets::{self, Icon},
+};
 use anyhow::{Result, ensure};
 use eframe::egui::{
     self, Align, Align2, Button, FontId, Layout, RichText, ScrollArea, Sense, TextEdit, Ui, vec2,
@@ -60,7 +63,6 @@ enum Edit {
 
 #[derive(Default)]
 pub struct Library {
-    pub open: Option<u64>,
     query: String,
     filter: Filter,
     edit: Option<Edit>,
@@ -91,29 +93,25 @@ impl Library {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, store: &mut Store, id: u64, live: bool) -> Option<Action> {
+    pub fn show(&mut self, ui: &mut Ui, store: &mut Store, live: bool) -> Option<Action> {
         let mut action = None;
         let items = &store.commands;
         let mut changes = None;
-        bottom_panel(ui, id).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(6., 3.);
+        egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6., 4.);
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(live, Button::selectable(false, "远程文件"))
-                    .clicked()
-                {
-                    action = Some(Action::Files);
-                }
-                let _ = ui.selectable_label(true, RichText::new("常用命令").strong());
+                ui.add(
+                    TextEdit::singleline(&mut self.query)
+                        .hint_text("搜索名称、命令、备注或分组")
+                        .id(search_id())
+                        .desired_width((ui.available_width() - 135.).min(300.)),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("收起").clicked() {
-                        self.open = None;
-                    }
                     if ui
-                        .add(
-                            Button::new(RichText::new("＋ 新增命令").color(egui::Color32::WHITE))
-                                .fill(BLUE),
-                        )
+                        .add(crate::ActionButton {
+                            height: 26.,
+                            ..primary("＋ 新增命令")
+                        })
                         .clicked()
                     {
                         self.issue.clear();
@@ -129,12 +127,6 @@ impl Library {
                             },
                         ));
                     }
-                    ui.add(
-                        TextEdit::singleline(&mut self.query)
-                            .hint_text("搜索名称、命令、备注或分组")
-                            .id(search_id())
-                            .desired_width(ui.available_width().min(245.)),
-                    );
                 });
             });
             ui.separator();
@@ -148,14 +140,26 @@ impl Library {
                     |ui| {
                         ScrollArea::vertical()
                             .id_salt("groups")
+                            .min_scrolled_height(22.)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.selectable_value(
+                                ui.spacing_mut().item_spacing.y = 2.;
+                                widgets::navigation(
+                                    ui,
                                     &mut self.filter,
                                     Filter::All,
-                                    format!("全部命令   {}", items.len()),
+                                    Icon::Terminal,
+                                    &format!("全部命令   {}", items.len()),
+                                    0,
                                 );
-                                ui.selectable_value(&mut self.filter, Filter::Favorites, "★  收藏");
+                                widgets::navigation(
+                                    ui,
+                                    &mut self.filter,
+                                    Filter::Favorites,
+                                    Icon::Star,
+                                    "收藏",
+                                    0,
+                                );
                                 ui.separator();
                                 for group in items
                                     .iter()
@@ -164,13 +168,15 @@ impl Library {
                                 {
                                     let f = Filter::Group(group.to_owned());
                                     let label = if group.is_empty() { "未分组" } else { group };
-                                    if ui
-                                        .add(Button::selectable(self.filter == f, label).truncate())
-                                        .on_hover_text(label)
-                                        .clicked()
-                                    {
-                                        self.filter = f;
-                                    }
+                                    widgets::navigation(
+                                        ui,
+                                        &mut self.filter,
+                                        f,
+                                        Icon::Directory,
+                                        label,
+                                        0,
+                                    )
+                                    .on_hover_text(label);
                                 }
                             });
                     },
@@ -183,19 +189,20 @@ impl Library {
                         .enumerate()
                         .filter_map(|(i, c)| self.filter.accepts(c, &q).then_some(i))
                         .collect();
-                    ui.horizontal(|ui| {
-                        ui.colored_label(BLUE, format!("{} 条", rows.len()));
-                        ui.colored_label(
-                            QUIET,
-                            if live {
-                                "双击填入当前终端，按回车执行"
-                            } else {
-                                "连接后可双击填入终端"
-                            },
-                        );
-                    });
+                    if ui.available_height() >= 78. {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(BLUE, format!("{} 条", rows.len()));
+                            ui.colored_label(
+                                QUIET,
+                                if live {
+                                    "双击填入当前终端，按回车执行"
+                                } else {
+                                    "连接后可双击填入终端"
+                                },
+                            );
+                        });
+                    }
                     if rows.is_empty() {
-                        ui.add_space(18.);
                         ui.centered_and_justified(|ui| {
                             ui.colored_label(
                                 QUIET,
@@ -210,6 +217,7 @@ impl Library {
                     }
                     ScrollArea::vertical()
                         .id_salt("command-list")
+                        .min_scrolled_height(22.)
                         .auto_shrink([false, false])
                         .show_rows(ui, 42., rows.len(), |ui, range| {
                             for n in range {
@@ -217,7 +225,14 @@ impl Library {
                                 let c = &items[i];
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .button(if c.favorite { "★" } else { "☆" })
+                                        .add(
+                                            Button::new(if c.favorite {
+                                                RichText::new("★").color(palette::AMBER)
+                                            } else {
+                                                RichText::new("☆").color(QUIET)
+                                            })
+                                            .frame_when_inactive(false),
+                                        )
                                         .on_hover_text("切换收藏")
                                         .clicked()
                                     {
@@ -233,9 +248,9 @@ impl Library {
                                         r,
                                         4.,
                                         if response.hovered() {
-                                            egui::Color32::from_rgb(218, 234, 255)
+                                            palette::HOVER
                                         } else {
-                                            LIGHT
+                                            palette::SURFACE
                                         },
                                     );
                                     let title = if c.note.is_empty() {
@@ -255,7 +270,7 @@ impl Library {
                                         Align2::LEFT_CENTER,
                                         &c.text,
                                         FontId::monospace(13.),
-                                        QUIET,
+                                        BLUE,
                                     );
                                     if live && response.double_clicked() {
                                         action = Some(Action::Fill(i));
@@ -328,6 +343,8 @@ impl Library {
                     ui.add(
                         TextEdit::multiline(&mut c.text)
                             .code_editor()
+                            .background_color(palette::SURFACE)
+                            .text_color(BLUE)
                             .desired_rows(2)
                             .desired_width(f32::INFINITY)
                             .hint_text("单行命令，如 df -h"),
@@ -372,13 +389,12 @@ impl Library {
             if !self.issue.is_empty() {
                 ui.colored_label(RED, &self.issue);
             }
-            ui.horizontal(|ui| {
-                (
-                    ui.button("  取消  ").clicked(),
-                    ui.add(primary(submit)).clicked(),
-                )
-            })
-            .inner
+            let button = if matches!(edit, Edit::Delete(_)) {
+                danger(submit)
+            } else {
+                primary(submit)
+            };
+            dialog_actions(ui, "取消", button, true)
         });
         if m.should_close() || m.inner.0 {
             self.edit = None;

@@ -17,7 +17,8 @@ use alacritty_terminal::{
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Ui, vec2};
 pub use find::search_id;
 use std::{cell::RefCell, rc::Rc, time::Instant};
-pub const BG: Color32 = Color32::from_rgb(18, 25, 37);
+const MATCH: Color32 = crate::palette::rgb(0xFFEB97);
+const CURRENT_MATCH: Color32 = crate::palette::rgb(0xFFAC59);
 
 #[derive(Clone, Default)]
 struct Replies(Rc<RefCell<Vec<u8>>>, Rc<std::cell::Cell<Theme>>);
@@ -221,7 +222,7 @@ impl Terminal {
             ui.heading("确认粘贴多行内容？");
             ui.label(format!("目标   {host}"));
             ui.colored_label(
-                crate::RED,
+                crate::palette::WARNING,
                 if text.ends_with('\n') {
                     "末尾有换行，最后一行也可能立即执行。"
                 } else {
@@ -233,7 +234,9 @@ impl Terminal {
                 ui.colored_label(crate::RED, "超过 1 MiB，请分段粘贴。");
             } else {
                 egui::Frame::NONE
-                    .fill(crate::LIGHT)
+                    .fill(crate::palette::SURFACE)
+                    .stroke((1., crate::palette::BORDER))
+                    .corner_radius(3)
                     .inner_margin(8)
                     .show(ui, |ui| {
                         egui::ScrollArea::both()
@@ -256,14 +259,7 @@ impl Terminal {
                             });
                     });
             }
-            ui.horizontal(|ui| {
-                (
-                    ui.button("  取消  ").clicked(),
-                    ui.add_enabled(!too_large, crate::primary("确认粘贴"))
-                        .clicked(),
-                )
-            })
-            .inner
+            crate::dialog_actions(ui, "取消", crate::primary("确认粘贴"), !too_large)
         });
         if m.should_close() || m.inner.0 {
             self.pending_paste = None;
@@ -420,7 +416,7 @@ impl Terminal {
             if flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
             }
-            let mut fg = resolve(c.fg, flags.contains(Flags::BOLD), theme);
+            let mut fg = foreground(c.fg, c.bg, flags, theme);
             let mut bg = resolve(c.bg, false, theme);
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg)
@@ -432,15 +428,14 @@ impl Terminal {
                 && m.contains(&item.point)
             {
                 bg = if self.find.as_ref().is_some_and(|f| f.active(m)) {
-                    Color32::from_rgb(255, 154, 63)
+                    CURRENT_MATCH
                 } else {
-                    Color32::from_rgb(255, 224, 118)
+                    MATCH
                 };
                 fg = crate::INK;
             }
             if view.selection.is_some_and(|s| s.contains(item.point)) {
-                bg = Color32::from_rgb(48, 88, 140);
-                fg = Color32::WHITE
+                (bg, fg) = theme.selection();
             }
             let mut size = cell;
             if flags.contains(Flags::WIDE_CHAR) {
@@ -564,6 +559,25 @@ fn key_bytes(k: Key, m: Modifiers, mode: TermMode) -> Vec<u8> {
     .to_vec()
 }
 
+fn foreground(fg: Color, bg: Color, flags: Flags, theme: Theme) -> Color32 {
+    // Only remap the black/white slots that would disappear on the default
+    // background. Preserve explicit color pairs, inverse video and RGB values.
+    if bg == Color::Named(NamedColor::Background) && !flags.contains(Flags::INVERSE) {
+        let low_contrast = if theme.light() {
+            matches!(
+                fg,
+                Color::Indexed(7 | 15) | Color::Named(NamedColor::White | NamedColor::BrightWhite)
+            )
+        } else {
+            matches!(fg, Color::Indexed(0) | Color::Named(NamedColor::Black))
+        };
+        if low_contrast {
+            return theme.ansi(8);
+        }
+    }
+    resolve(fg, flags.contains(Flags::BOLD), theme)
+}
+
 fn resolve(c: Color, bold: bool, theme: Theme) -> Color32 {
     match c {
         Color::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
@@ -573,19 +587,8 @@ fn resolve(c: Color, bold: bool, theme: Theme) -> Color32 {
     }
 }
 fn palette(i: usize, theme: Theme) -> Color32 {
-    const BASIC: [u32; 16] = [
-        0x161d29, 0xf47883, 0x88d79c, 0xeac474, 0x73adff, 0xc79bef, 0x65cfd3, 0xd4ddea, 0x748195,
-        0xff9299, 0xa2efae, 0xffdc87, 0x91c5ff, 0xe1b7ff, 0x88edef, 0xffffff,
-    ];
-    const LIGHT: [u32; 16] = [
-        0x1a2433, 0xa42d3c, 0x17633d, 0x895206, 0x1a54ad, 0x733598, 0x086970, 0x68748a, 0x586474,
-        0xbf283c, 0x087337, 0x985606, 0x225bca, 0x834baa, 0x18757f, 0x586679,
-    ];
     match i {
-        0..=15 => {
-            let [_, r, g, b] = if theme.light() { LIGHT[i] } else { BASIC[i] }.to_be_bytes();
-            Color32::from_rgb(r, g, b)
-        }
+        0..=15 => theme.ansi(i),
         16..=231 => {
             let v = i - 16;
             let part = |n: usize| [0, 95, 135, 175, 215, 255][n % 6];
@@ -601,6 +604,76 @@ fn palette(i: usize, theme: Theme) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn theme_text_ansi_selection_and_search_have_readable_contrast() {
+        use crate::palette::assert_readable;
+        let default_bg = Color::Named(NamedColor::Background);
+        for (theme, _) in Theme::ALL {
+            assert_readable(theme.foreground(), theme.background());
+            let (bg, fg) = theme.selection();
+            assert_readable(fg, bg);
+            for slot in 0..=15 {
+                let color = foreground(Color::Indexed(slot), default_bg, Flags::empty(), theme);
+                assert_readable(color, theme.background());
+            }
+            for named in [
+                NamedColor::Black,
+                NamedColor::White,
+                NamedColor::BrightWhite,
+                NamedColor::Blue,
+                NamedColor::Yellow,
+                NamedColor::Foreground,
+            ] {
+                for flags in [Flags::empty(), Flags::BOLD] {
+                    assert_readable(
+                        foreground(Color::Named(named), default_bg, flags, theme),
+                        theme.background(),
+                    );
+                }
+            }
+        }
+        assert_ne!(MATCH, CURRENT_MATCH);
+        for bg in [MATCH, CURRENT_MATCH] {
+            assert_readable(crate::INK, bg);
+        }
+    }
+
+    #[test]
+    fn theme_preserves_explicit_color_pairs_inverse_and_true_color() {
+        let default_bg = Color::Named(NamedColor::Background);
+        for (theme, _) in Theme::ALL {
+            for (slot, name) in [
+                (0, NamedColor::Black),
+                (7, NamedColor::White),
+                (15, NamedColor::BrightWhite),
+            ] {
+                for fg in [Color::Indexed(slot), Color::Named(name)] {
+                    let original = theme.ansi(slot as usize);
+                    assert_eq!(
+                        foreground(fg, Color::Indexed(4), Flags::empty(), theme),
+                        original
+                    );
+                    assert_eq!(foreground(fg, default_bg, Flags::INVERSE, theme), original);
+                }
+            }
+            let rgb = Color::Spec(Rgb {
+                r: 4,
+                g: 18,
+                b: 255,
+            });
+            assert_eq!(
+                foreground(rgb, default_bg, Flags::BOLD, theme),
+                Color32::from_rgb(4, 18, 255)
+            );
+            assert_eq!(resolve(Color::Indexed(16), false, theme), Color32::BLACK);
+            assert_eq!(resolve(Color::Indexed(231), false, theme), Color32::WHITE);
+            assert_eq!(
+                resolve(Color::Indexed(255), false, theme),
+                Color32::from_gray(238)
+            );
+        }
+    }
+
     #[test]
     fn split_input_and_ansi() {
         let mut t = Terminal::new((80, 24));
@@ -716,7 +789,7 @@ mod tests {
         assert!(
             String::from_utf8(response)
                 .unwrap()
-                .contains("f8f8/fafa/fdfd")
+                .contains("fbfb/fcfc/fcfc")
         );
         t.clear();
         assert_eq!(t.term.grid()[Line(0)][Column(0)].c, ' ');

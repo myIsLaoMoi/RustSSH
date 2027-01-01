@@ -20,6 +20,7 @@ pub struct Tab {
     pub profile: Profile,
     pub session: Option<Session>,
     pub terminal: Terminal,
+    pub docks: Docks,
     pub live: bool,
     pub status: &'static str,
     pub startup_command: Option<String>,
@@ -54,6 +55,7 @@ impl Tab {
             id,
             profile: req.profile,
             terminal: Terminal::new(size),
+            docks: Docks::default(),
             session: None,
             live: false,
             status: "正在连接",
@@ -204,13 +206,13 @@ impl Tab {
     }
     pub fn dot(&self) -> Color {
         if self.live {
-            Color::from_rgb(31, 174, 121)
+            palette::ONLINE
         } else if self.session.is_some() || self.waiting() {
-            Color::from_rgb(221, 155, 47)
+            palette::AMBER
         } else if self.error.is_some() {
             RED
         } else {
-            Color::from_rgb(139, 155, 175)
+            palette::MUTED
         }
     }
     pub fn end(&mut self, status: &'static str, err: Option<String>) {
@@ -261,7 +263,6 @@ impl Tab {
         if let Some(s) = &mut self.session {
             s.set_visible(visible);
             s.files.poll();
-            s.monitor.set_active(active);
             s.monitor.poll();
         }
         while let Some(s) = &mut self.session {
@@ -304,7 +305,9 @@ impl Tab {
                     startup_command = self.startup_command.take();
                 }
                 Ok(Event::Data(bytes)) => {
-                    s.files.observe(&bytes);
+                    if matches!(self.docks.tool, Tool::Files | Tool::Tasks) {
+                        s.files.observe(&bytes);
+                    }
                     self.terminal.feed(&bytes);
                     budget = budget.saturating_sub(bytes.len());
                     if budget == 0 {
@@ -324,10 +327,24 @@ impl Tab {
                 }
             }
         }
+        self.sync_panels(active);
         let bytes = self.terminal.replies(ctx);
         self.send(bytes);
         if let Some(command) = startup_command {
             self.send(command.into_bytes());
+        }
+    }
+    // A layout can already be visible during authentication or after disconnect.
+    // Only the foreground shell may start file browsing and monitoring.
+    pub fn sync_panels(&mut self, active: bool) {
+        if let Some(s) = &mut self.session {
+            if s.files.take_queue_request() {
+                self.docks.tool = Tool::Tasks;
+            }
+            s.monitor
+                .set_active(self.live && active && self.docks.monitor);
+            s.files
+                .set_visible(self.live && active && self.docks.tool == Tool::Files);
         }
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, store: &Store) {
@@ -339,13 +356,22 @@ impl Tab {
         } else if let Some(error) = self.recovery_notice.as_ref().or(self.error.as_ref()) {
             let m = dialog("error").show(ctx, |ui| {
                 ui.set_width(460.);
-                ui.label(RichText::new(self.profile.label()).color(RED).size(18.));
+                ui.heading(if self.recovery_notice.is_some() {
+                    "自动回传已停止"
+                } else {
+                    self.status
+                });
+                ui.colored_label(QUIET, self.profile.label());
                 egui::ScrollArea::vertical()
                     .max_height(230.)
                     .show(ui, |ui| {
-                        ui.label(error);
+                        ui.colored_label(RED, error);
                     });
-                ui.add(primary("关闭")).clicked()
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(primary("关闭")).clicked()
+                })
+                .inner
             });
             if (m.inner || m.should_close()) && self.recovery_notice.take().is_none() {
                 self.error = None;
@@ -365,15 +391,12 @@ impl Tab {
                 ui.label(self.profile.label());
                 manager::secret_input(ui, &mut p.secret, "仅本次使用", p.focus);
                 p.focus = false;
-                ui.horizontal(|ui| {
-                    let cancel = ui.button("取消").clicked();
-                    let ok = ui
-                        .add_enabled(!p.secret.is_empty(), primary("连接"))
-                        .clicked()
-                        || ctx.input(|i| i.key_pressed(Key::Enter));
-                    (cancel, ok && !p.secret.is_empty())
-                })
-                .inner
+                let ready = !p.secret.is_empty();
+                let (cancel, ok) = dialog_actions(ui, "取消", primary("连接"), ready);
+                (
+                    cancel,
+                    ready && (ok || ctx.input(|i| i.key_pressed(Key::Enter))),
+                )
             });
             if m.should_close() || m.inner.0 {
                 manager::clear_secret(ctx);
@@ -394,22 +417,18 @@ impl Tab {
                         .color(INK),
                 );
                 ui.label(self.profile.label());
-                ui.label(&v.algorithm);
+                ui.colored_label(QUIET, &v.algorithm);
                 Frame::NONE
                     .inner_margin(10)
                     .corner_radius(4)
-                    .fill(LIGHT)
+                    .fill(palette::HOVER)
+                    .stroke((1., palette::TINT))
                     .show(ui, |ui| {
-                        ui.monospace(&v.fingerprint);
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new(&v.fingerprint).monospace().color(INK));
                     });
                 ui.label("请通过可信渠道核对 SHA256 指纹。确认后保存到本机，后续连接自动校验。");
-                ui.horizontal(|ui| {
-                    (
-                        ui.button("  拒绝  ").clicked(),
-                        ui.add(primary("信任并保存")).clicked(),
-                    )
-                })
-                .inner
+                dialog_actions(ui, "拒绝", primary("信任并保存"), true)
             });
             if m.inner.0 || m.should_close() {
                 self.end("已取消连接", None);

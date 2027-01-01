@@ -4,6 +4,7 @@ mod linux;
 #[cfg(test)]
 pub(crate) mod tests;
 mod ui;
+pub use ui::show;
 
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
@@ -42,7 +43,6 @@ enum Order {
 pub struct Panel {
     tx: watch::Sender<Config>,
     rx: mpsc::Receiver<Report>,
-    pub visible: bool,
     active: bool,
     processes: bool,
     interval: u64,
@@ -59,7 +59,6 @@ pub fn pair(ctx: egui::Context) -> (Panel, Service) {
         Panel {
             tx,
             rx,
-            visible: false,
             active: false,
             processes: false,
             interval: 2,
@@ -77,10 +76,6 @@ pub fn pair(ctx: egui::Context) -> (Panel, Service) {
     )
 }
 impl Panel {
-    pub fn toggle(&mut self) {
-        self.visible = !self.visible;
-        self.configure();
-    }
     fn configure(&mut self) {
         self.sample = None;
         self.history.clear();
@@ -89,11 +84,7 @@ impl Panel {
     fn change_view(&mut self) {
         let generation = self.tx.borrow().generation.wrapping_add(1);
         self.tx.send_replace(Config {
-            seconds: if self.active && self.visible {
-                self.interval
-            } else {
-                0
-            },
+            seconds: if self.active { self.interval } else { 0 },
             processes: self.processes,
             generation,
         });
@@ -102,9 +93,7 @@ impl Panel {
     pub fn set_active(&mut self, active: bool) {
         if active != self.active {
             self.active = active;
-            if self.visible {
-                self.configure();
-            }
+            self.configure();
         }
     }
     pub fn poll(&mut self) {

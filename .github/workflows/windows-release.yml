@@ -2,6 +2,8 @@ name: Windows release
 
 on:
   push:
+    branches:
+      - "fix/editor-window-and-image-preview"
     tags:
       - "v*"
   workflow_dispatch:
