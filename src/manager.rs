@@ -1,11 +1,15 @@
 use crate::{
-    INK, LIGHT, QUIET, RED, dialog, primary,
+    BLUE, INK, QUIET, RED, danger, dialog, dialog_actions,
+    palette::{self, AMBER, BORDER, LIGHT, SURFACE},
+    primary,
     storage::{Catalog, Profile, Store, inside},
     transfer,
+    widgets::{self, Icon},
 };
 use anyhow::{Result, ensure};
 use eframe::egui::{
-    self, Align, Button, Frame, Key, Layout, Margin, RichText, ScrollArea, TextEdit, Ui,
+    self, Align, Align2, Button, FontId, Frame, Key, Layout, Margin, Rect, RichText, ScrollArea,
+    Sense, TextEdit, Ui, vec2,
 };
 use zeroize::Zeroizing;
 
@@ -107,7 +111,14 @@ impl Editor {
     }
     fn row(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
         ui.horizontal(|ui| {
-            ui.add_sized([64., 28.], egui::Label::new(name).halign(Align::Min));
+            let (r, _) = ui.allocate_exact_size(vec2(64., 28.), Sense::hover());
+            ui.painter().text(
+                r.left_center(),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(13.),
+                QUIET,
+            );
             body(ui);
         });
     }
@@ -138,7 +149,7 @@ impl Editor {
                     "编辑 SSH 连接"
                 },
             );
-            ui.add_space(6.);
+            ui.separator();
             ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 200.).max(160.))
                 .show(ui, |ui| {
@@ -160,20 +171,15 @@ impl Editor {
                         Self::field(ui, "文件夹", &mut p.folder, "可直接输入 生产/华东", false);
                     });
                     Self::row(ui, "主机", |ui| {
-                        Self::field(ui, "主机", &mut p.host, "IP 地址或主机名", self.focus)
-                    });
-                    Self::row(ui, "端口", |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width() - 110., 28.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                Self::field(ui, "主机", &mut p.host, "IP 地址或主机名", self.focus)
+                            },
+                        );
+                        ui.colored_label(QUIET, "端口");
                         Self::field(ui, "端口", &mut self.port, "22", false)
-                    });
-                    Self::row(ui, "连接超时", |ui| {
-                        ui.add(TextEdit::singleline(&mut self.timeout).desired_width(48.));
-                        ui.label("秒（3–120）");
-                        ui.label("保活");
-                        ui.add(TextEdit::singleline(&mut self.keepalive).desired_width(48.));
-                        ui.label("秒，0 关闭");
-                    });
-                    Self::row(ui, "", |ui| {
-                        ui.checkbox(&mut p.auto_reconnect, "断线后自动重连（最多 3 次）");
                     });
                     Self::row(ui, "用户名", |ui| {
                         Self::field(ui, "用户名", &mut p.user, "登录用户名", false)
@@ -187,9 +193,11 @@ impl Editor {
                         0
                     };
                     Self::row(ui, "认证", |ui| {
-                        ui.radio_value(&mut mode, 0, "密码");
-                        ui.radio_value(&mut mode, 1, "私钥");
-                        ui.radio_value(&mut mode, 2, "SSH Agent");
+                        for (value, label) in [(0, "密码"), (1, "私钥"), (2, "SSH Agent")] {
+                            let text =
+                                RichText::new(label).color(if mode == value { BLUE } else { INK });
+                            ui.radio_value(&mut mode, value, text);
+                        }
                     });
                     let current_mode = if p.agent {
                         2
@@ -245,17 +253,39 @@ impl Editor {
                     Self::row(ui, "", |ui| {
                         ui.checkbox(&mut p.favorite, "加入收藏夹");
                     });
+                    ui.separator();
+                    Self::row(ui, "连接超时", |ui| {
+                        ui.add(TextEdit::singleline(&mut self.timeout).desired_width(48.));
+                        ui.label("秒（3–120）");
+                        ui.label("保活");
+                        ui.add(TextEdit::singleline(&mut self.keepalive).desired_width(48.));
+                        ui.label("秒，0 关闭");
+                    });
+                    Self::row(ui, "", |ui| {
+                        ui.checkbox(&mut p.auto_reconnect, "断线后自动重连（最多 3 次）");
+                    });
                 });
             if !self.error.is_empty() {
                 ui.colored_label(RED, &self.error);
             }
-            ui.add_space(6.);
+            ui.separator();
             ui.horizontal(|ui| {
-                cancel = ui.button("  取消  ").clicked();
+                ui.set_height(32.);
+                cancel = ui
+                    .add(Button::new("取消").min_size(vec2(76., 32.)))
+                    .clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     connect = ui.add(primary("保存并连接")).clicked() || enter;
-                    save = connect || ui.button("  保存  ").clicked();
-                    if self.p.id == 0 && !self.remember && ui.button("仅本次连接").clicked() {
+                    save = connect
+                        || ui
+                            .add(Button::new("保存").min_size(vec2(76., 32.)))
+                            .clicked();
+                    if self.p.id == 0
+                        && !self.remember
+                        && ui
+                            .add(Button::new("仅本次连接").min_size(vec2(88., 32.)))
+                            .clicked()
+                    {
                         connect = true;
                     }
                 });
@@ -287,6 +317,77 @@ impl Editor {
         }
         (false, None)
     }
+}
+
+fn connection_row(ui: &mut Ui, profile: Option<&Profile>, selected: bool) -> egui::Response {
+    let header = profile.is_none();
+    let (r, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), if header { 30. } else { 32. }),
+        if header {
+            Sense::hover()
+        } else {
+            Sense::click()
+        },
+    );
+    let p = ui.painter_at(r);
+    if header {
+        p.rect_filled(r, 0., LIGHT);
+    } else {
+        widgets::row_background(&p, r, selected, response.hovered() || response.has_focus());
+    }
+    let width = r.width();
+    let name_end = (width * 0.32).max(143.);
+    let address_end = if width >= 525. { width * 0.75 } else { width };
+    let (name, address, note) = if let Some(profile) = profile {
+        let center = r.left_center() + vec2(16., 0.);
+        if profile.favorite {
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                "★",
+                FontId::proportional(15.),
+                AMBER,
+            );
+        } else {
+            Icon::Server.paint(&p, center, 15., if selected { BLUE } else { QUIET });
+        }
+        (
+            profile.name.as_str(),
+            profile.label(),
+            profile.note.as_str(),
+        )
+    } else {
+        ("名称", "登录地址".to_owned(), "备注")
+    };
+    for (start, end, value, c) in [
+        (
+            if header { 10. } else { 31. },
+            name_end,
+            name,
+            if selected { BLUE } else { INK },
+        ),
+        (name_end, address_end, address.as_str(), QUIET),
+        (address_end, width, note, QUIET),
+    ] {
+        if start >= end {
+            continue;
+        }
+        if header && start > 10. {
+            p.vline(r.left() + start - 8., r.y_range().shrink(7.), (1., BORDER));
+        }
+        let clip = Rect::from_min_max(
+            r.left_top() + vec2(start, 0.),
+            r.left_bottom() + vec2(end - 12., 0.),
+        );
+        widgets::text_cell(
+            ui,
+            clip,
+            value,
+            if header { 12. } else { 13. },
+            if header { QUIET } else { c },
+        );
+    }
+    response
 }
 
 #[derive(Default, PartialEq)]
@@ -416,6 +517,106 @@ impl Manager {
         }
         Ok(None)
     }
+    pub fn quick_list(
+        &mut self,
+        ui: &mut Ui,
+        area: egui::Rect,
+        catalog: &Catalog,
+    ) -> Option<Request> {
+        use palette::{NIGHT_HOVER, NIGHT_LINE, NIGHT_QUIET, NIGHT_SELECTED, NIGHT_TEXT, SKY};
+        let mut request = None;
+        let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("saved").max_rect(area));
+        ui.shrink_clip_rect(area);
+        ui.spacing_mut().item_spacing.y = 2.;
+        let recent = !catalog.recent.is_empty();
+        let muted = NIGHT_QUIET;
+        let bright = NIGHT_TEXT;
+        if area.height() > 93. {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if recent {
+                        "最近连接"
+                    } else {
+                        "已保存的连接"
+                    })
+                    .color(muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("双击连接").size(12.).color(muted));
+                });
+            });
+        }
+        let len = if recent {
+            catalog.recent.len()
+        } else {
+            catalog.profiles.len()
+        };
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(&mut ui, 38., len, |ui, rows| {
+                for index in rows {
+                    let profile = if recent {
+                        catalog.get(catalog.recent[index])
+                    } else {
+                        catalog.profiles.get(index)
+                    };
+                    let Some(p) = profile else { continue };
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
+                    let selected = self.selected == p.id;
+                    let painter = ui.painter_at(r);
+                    let name = p.label();
+                    let width = r.width();
+                    if selected {
+                        painter.rect_filled(r, 3., NIGHT_SELECTED);
+                        painter.vline(r.left() + 1., r.y_range().shrink(3.), (2., SKY));
+                    } else if resp.hovered() || resp.has_focus() {
+                        painter.rect_filled(r, 3., NIGHT_HOVER);
+                    } else {
+                        painter.hline(r.x_range(), r.bottom() - 0.5, (1., NIGHT_LINE));
+                    }
+                    let icon = if recent { Icon::Clock } else { Icon::Server };
+                    icon.paint(&painter, r.left_center() + vec2(16., 0.), 16., SKY);
+                    for (start, end, value, color) in [
+                        (33., width * 0.43 - 5., p.name.as_str(), bright),
+                        (width * 0.43, width - 36., name.as_str(), muted),
+                    ] {
+                        let clip = egui::Rect::from_min_max(
+                            r.left_top() + vec2(start, 0.),
+                            r.left_bottom() + vec2(end, 0.),
+                        );
+                        widgets::text_cell(ui, clip, value, 14., color);
+                    }
+                    let go = ui
+                        .interact(
+                            egui::Rect::from_center_size(
+                                r.right_center() - vec2(17., 0.),
+                                vec2(32., 32.),
+                            ),
+                            ui.scope_id().with(p.id),
+                            Sense::click(),
+                        )
+                        .on_hover_text("连接");
+                    Icon::Arrow.paint(
+                        &painter,
+                        go.rect.center(),
+                        17.,
+                        if go.hovered() { bright } else { SKY },
+                    );
+                    if resp.clicked() {
+                        self.selected = p.id;
+                    }
+                    if resp.double_clicked() || go.clicked() {
+                        request = Some(Request {
+                            profile: p.clone(),
+                            secret: Default::default(),
+                        });
+                    }
+                    resp.on_hover_text(format!("{}\n{}", p.name, name));
+                }
+            });
+        request
+    }
     pub fn show(&mut self, ctx: &egui::Context, store: &mut Store) -> Option<Request> {
         if let Some(editor) = &mut self.editor {
             let (done, request) = editor.show(ctx, store);
@@ -435,15 +636,9 @@ impl Manager {
                 if let Some(p) = store.catalog.get(id) {
                     ui.label(format!("{}\n{}\n已打开的会话将保留。", p.name, p.label()));
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
-                        self.deleting = None;
-                    }
-                    ui.button(RichText::new("确认删除").color(RED)).clicked()
-                })
-                .inner
+                dialog_actions(ui, "取消", danger("确认删除"), true)
             });
-            if modal.inner {
+            if modal.inner.1 {
                 if let Err(e) = store.update(|c| {
                     c.remove(id);
                     Ok(())
@@ -451,7 +646,7 @@ impl Manager {
                     self.error = e.to_string();
                 }
                 self.deleting = None;
-            } else if modal.should_close() {
+            } else if modal.inner.0 || modal.should_close() {
                 self.deleting = None;
             }
             return None;
@@ -473,10 +668,8 @@ impl Manager {
                 if !self.error.is_empty() {
                     ui.colored_label(RED, &self.error);
                 }
-                (
-                    ui.button("取消").clicked(),
-                    ui.add(primary("确定")).clicked() || ctx.input(|i| i.key_pressed(Key::Enter)),
-                )
+                let (cancel, ok) = dialog_actions(ui, "取消", primary("确定"), true);
+                (cancel, ok || ctx.input(|i| i.key_pressed(Key::Enter)))
             });
             if modal.inner.0 || modal.should_close() {
                 self.folder = None;
@@ -500,9 +693,11 @@ impl Manager {
         let mut startup = store.settings.show_manager;
         let modal = dialog("manager").show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 76.).clamp(550., 820.);
-            let h = (ctx.content_rect().height() - 245.).clamp(150., 340.);
+            let h = (ctx.content_rect().height() - 245.).clamp(150., 351.);
             ui.set_width(w);
             ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
+                Icon::Server.paint(ui.painter(), r.center(), 22., BLUE);
                 title(ui, "连接管理器");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = ui.button("  ×  ").clicked();
@@ -516,16 +711,29 @@ impl Manager {
             });
             ui.add_space(4.);
             ui.horizontal(|ui| {
+                ui.set_height(32.);
+                ui.spacing_mut().item_spacing.x = 4.;
                 if ui.add(primary("＋ 新建连接")).clicked() {
                     action = Some(Action::New);
                 }
-                if ui.button("新建文件夹").clicked() {
+                if widgets::tool(ui, Icon::NewFolder, "新建文件夹", false, "新建文件夹").clicked()
+                {
                     action = Some(Action::NewFolder);
                 }
-                if ui.button("导入连接").clicked() {
+                if widgets::tool(
+                    ui,
+                    Icon::Download,
+                    "导入连接",
+                    false,
+                    "从 JSON 文件导入连接",
+                )
+                .clicked()
+                {
                     import_connections = true;
                 }
-                if ui.button("导出连接").clicked() {
+                if widgets::tool(ui, Icon::Upload, "导出连接", false, "导出连接到 JSON 文件")
+                    .clicked()
+                {
                     export_connections = true;
                 }
                 if matches!(self.view, View::Folder(_)) {
@@ -540,59 +748,64 @@ impl Manager {
             ui.separator();
             ui.horizontal_top(|ui| {
                 Frame::NONE
-                    .fill(LIGHT)
+                    .fill(SURFACE)
                     .inner_margin(8)
                     .corner_radius(5)
                     .show(ui, |ui| {
                         ui.set_width(144.);
-                        ScrollArea::both()
+                        ui.spacing_mut().item_spacing.y = 3.;
+                        ScrollArea::vertical()
                             .id_salt("tree")
                             .max_height(h - 16.)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
-                                    ui.selectable_value(&mut self.view, View::All, "全部连接");
-                                    ui.selectable_value(
-                                        &mut self.view,
-                                        View::Favorites,
-                                        "★  收藏夹",
-                                    );
-                                    ui.selectable_value(&mut self.view, View::Recent, "最近连接");
+                                    for (value, icon, text) in [
+                                        (View::All, Icon::Server, "全部连接"),
+                                        (View::Favorites, Icon::Star, "收藏夹"),
+                                        (View::Recent, Icon::Clock, "最近连接"),
+                                    ] {
+                                        widgets::navigation(
+                                            ui,
+                                            &mut self.view,
+                                            value,
+                                            icon,
+                                            text,
+                                            0,
+                                        );
+                                    }
                                     ui.separator();
                                     ui.colored_label(QUIET, "文件夹");
                                     for f in &store.catalog.folders {
                                         let depth = f.matches('/').count();
                                         let name = f.rsplit('/').next().unwrap();
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(depth as f32 * 12.);
-                                            ui.selectable_value(
-                                                &mut self.view,
-                                                View::Folder(f.clone()),
-                                                format!("›  {name}"),
-                                            )
-                                            .on_hover_text(f);
-                                        });
+                                        widgets::navigation(
+                                            ui,
+                                            &mut self.view,
+                                            View::Folder(f.clone()),
+                                            Icon::Directory,
+                                            name,
+                                            depth,
+                                        )
+                                        .on_hover_text(f);
                                     }
                                 })
                             });
                     });
                 ui.vertical(|ui| {
-                    ui.set_width(w - 172.);
+                    ui.set_width(w - 168.);
+                    ui.spacing_mut().item_spacing.y = 0.;
                     let list = self.list(&store.catalog);
                     if !list.iter().any(|p| p.id == self.selected) {
                         self.selected = list.first().map_or(0, |p| p.id);
                     }
-                    ui.horizontal(|ui| {
-                        ui.colored_label(QUIET, format!("连接   ·   {}", list.len()));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.colored_label(QUIET, "双击打开    /    右键管理");
-                        });
-                    });
+                    connection_row(ui, None, false);
+                    widgets::rule(ui);
                     ScrollArea::vertical()
                         .id_salt("profiles")
                         .auto_shrink([false, false])
-                        .max_height(h - 32.)
-                        .show(ui, |ui| {
+                        .max_height(h - 31.)
+                        .show_rows(ui, 32., list.len(), |ui, rows| {
                             if list.is_empty() {
                                 ui.add_space(h * 0.24);
                                 ui.vertical_centered(|ui| {
@@ -604,26 +817,16 @@ impl Manager {
                                             "这里没有匹配的连接"
                                         },
                                     );
+                                    ui.add_space(8.);
                                     if ui.button("新建 SSH 连接").clicked() {
                                         action = Some(Action::New);
                                     }
                                 });
                             }
-                            for p in list {
-                                let text = format!(
-                                    "{}{}     ·     {}     {}",
-                                    if p.favorite { "★  " } else { "" },
-                                    p.name,
-                                    p.label(),
-                                    p.note
-                                );
-                                let r = ui
-                                    .add_sized(
-                                        [ui.available_width(), 34.],
-                                        Button::selectable(self.selected == p.id, text).truncate(),
-                                    )
+                            for &p in &list[rows] {
+                                let r = connection_row(ui, Some(p), self.selected == p.id)
                                     .on_hover_text(format!(
-                                        "{}\n{}\n{}  {}",
+                                        "{}\n{}\n{}  {}\n双击连接，右键管理",
                                         p.name,
                                         p.label(),
                                         p.folder,
@@ -650,7 +853,12 @@ impl Manager {
                                         ),
                                         ("删除", Action::Delete),
                                     ] {
-                                        if ui.button(name).clicked() {
+                                        let mut label = RichText::new(name);
+                                        if matches!(a, Action::Delete) {
+                                            ui.separator();
+                                            label = label.color(RED);
+                                        }
+                                        if ui.button(label).clicked() {
                                             self.selected = p.id;
                                             action = Some(a);
                                             ui.close();
@@ -666,10 +874,11 @@ impl Manager {
                 ui.colored_label(RED, &self.error);
             }
             if !self.notice.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(31, 125, 81), &self.notice);
+                ui.colored_label(palette::SUCCESS, &self.notice);
             }
             ui.horizontal(|ui| {
-                ui.checkbox(&mut startup, "启动时显示");
+                ui.set_height(32.);
+                ui.checkbox(&mut startup, "起始页显示连接列表");
                 let selected = store.catalog.get(self.selected);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui

@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
-pub use ui::Panel;
+pub use ui::{Panel, browser, empty_queue};
 
 #[derive(Clone)]
 struct Entry {

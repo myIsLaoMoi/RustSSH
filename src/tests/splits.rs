@@ -186,7 +186,7 @@ fn split_monitor_only_collects_for_focused_pane() {
     let dir = storage::tests::Temp::new();
     let ctx = egui::Context::default();
     let mut app = recovery_app(&dir, &ctx, Arc::default());
-    app.perform(&ctx, Action::Monitor);
+    assert!(app.docks().monitor);
     let has_data = |a: &App| a.tabs[0].session.as_ref().unwrap().monitor.has_data();
     wait_for(&mut app, &ctx, has_data);
     key(&mut app, &ctx, Key::E);
@@ -211,7 +211,7 @@ fn split_small_window_and_multiple_groups_remain_independent() {
     assert_eq!(view.next(4), Some(3));
     let layout = |view: &mut Splits, size| {
         ctx.run_ui(Default::default(), |ui| {
-            view.layout(ui, 2, Rect::from_min_size(egui::Pos2::ZERO, size));
+            view.layout(ui, 2, Rect::from_min_size(egui::Pos2::ZERO, size), false);
         })
         .textures_delta
         .clear();

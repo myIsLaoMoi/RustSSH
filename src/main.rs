@@ -4,6 +4,7 @@ mod commands;
 mod files;
 mod manager;
 mod monitor;
+mod palette;
 mod panes;
 mod preferences;
 mod splits;
@@ -14,6 +15,9 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod widgets;
+mod workspace;
+use workspace::{Docks, Tool};
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32 as Color, FontId, Frame, Key, Layout, Margin, Rect,
@@ -22,44 +26,90 @@ use eframe::egui::{
 use splits::{Axis, Splits};
 use ssh::{Event, Login, Session};
 use std::collections::BTreeSet;
-use terminal::{BG, Terminal};
+use terminal::Terminal;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
 
-const BLUE: Color = Color::from_rgb(30, 102, 212);
-const INK: Color = Color::from_rgb(29, 48, 75);
-const QUIET: Color = Color::from_rgb(86, 105, 130);
-const LIGHT: Color = Color::from_rgb(241, 245, 250);
-const RED: Color = Color::from_rgb(187, 54, 59);
+use palette::{BLUE, INK, LIGHT, QUIET, RED};
 
-fn primary(text: &str) -> Button<'_> {
-    Button::new(RichText::new(text).size(14.).color(Color::WHITE))
-        .fill(BLUE)
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(5)
-        .min_size(vec2(92., 32.))
+fn primary(text: &str) -> ActionButton<'_> {
+    ActionButton {
+        text,
+        fill: palette::PRIMARY,
+        height: 32.,
+    }
 }
 
-fn bottom_panel(ui: &Ui, id: u64) -> egui::Panel {
-    let max = (ui.available_height() - 148.).max(175.);
-    egui::Panel::bottom(("tools", id))
-        .resizable(true)
-        .default_size(250.0_f32.min(max))
-        .size_range(165.0..=max)
-        .frame(
-            Frame::NONE
-                .fill(Color::WHITE)
-                .inner_margin(Margin::symmetric(12, 5)),
-        )
+fn danger(text: &str) -> ActionButton<'_> {
+    ActionButton {
+        text,
+        fill: RED,
+        height: 32.,
+    }
+}
+
+struct ActionButton<'a> {
+    text: &'a str,
+    fill: Color,
+    height: f32,
+}
+
+impl egui::Widget for ActionButton<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        ui.scope(|ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            for (state, shade) in [
+                (&mut widgets.inactive, 0.),
+                (&mut widgets.hovered, 0.12),
+                (&mut widgets.active, 0.24),
+            ] {
+                let color = self.fill.lerp_to_gamma(Color::BLACK, shade);
+                state.weak_bg_fill = color;
+                state.bg_stroke = (1., color).into();
+            }
+            ui.add(
+                Button::new(RichText::new(self.text).size(14.).color(Color::WHITE))
+                    .corner_radius(4)
+                    .min_size(vec2(92., self.height)),
+            )
+        })
+        .inner
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+}
+
+fn dialog_actions(
+    ui: &mut Ui,
+    cancel: &str,
+    submit: ActionButton<'_>,
+    enabled: bool,
+) -> (bool, bool) {
+    ui.add_space(4.);
+    ui.separator();
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.set_height(32.);
+        let ok = ui.add_enabled(enabled, submit).clicked();
+        let cancel = ui
+            .add(Button::new(cancel).min_size(vec2(76., 32.)))
+            .clicked();
+        (cancel, ok)
+    })
+    .inner
+}
+
+fn dialog_frame() -> Frame {
+    Frame::NONE
+        .fill(Color::WHITE)
+        .inner_margin(20)
+        .stroke((1., palette::BORDER))
+        .shadow(palette::shadow())
+        .corner_radius(6)
 }
 
 fn dialog(id: &str) -> egui::Modal {
-    egui::Modal::new(egui::Id::unique(id)).frame(
-        Frame::NONE
-            .fill(Color::WHITE)
-            .inner_margin(24)
-            .corner_radius(10),
-    )
+    egui::Modal::new(egui::Id::unique(id))
+        .backdrop_color(Color::from_rgba_unmultiplied(11, 26, 40, 87))
+        .frame(dialog_frame())
 }
 
 use manager::{Manager, Request};
@@ -87,6 +137,7 @@ enum Action {
     Manager,
     Files,
     Commands,
+    Tool(Tool),
     Fill(usize),
     Find,
     Zoom(i16),
@@ -120,7 +171,7 @@ impl Batch {
     ) -> Option<(Vec<storage::Profile>, String)> {
         let mut result = None;
         let modal = dialog("batch-command").show(ctx, |ui| {
-            ui.set_width(620.);
+            ui.set_width((ctx.content_rect().width() - 76.).clamp(360., 620.));
             ui.heading("批量执行命令");
             ui.label("选择已保存的连接，命令会在每台服务器的独立标签中执行。");
             ui.colored_label(
@@ -129,12 +180,14 @@ impl Batch {
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.command)
+                    .font(egui::TextStyle::Monospace)
+                    .background_color(palette::SURFACE)
                     .hint_text("例如：uname -a")
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(8.);
             egui::ScrollArea::vertical()
-                .max_height(260.)
+                .max_height((ctx.content_rect().height() - 255.).clamp(72., 260.))
                 .show(ui, |ui| {
                     for profile in &store.catalog.profiles {
                         let mut checked = self.selected.contains(&profile.id);
@@ -159,14 +212,12 @@ impl Batch {
             if !self.issue.is_empty() {
                 ui.colored_label(RED, &self.issue);
             }
-            ui.horizontal(|ui| {
-                let cancel = ui.button("取消").clicked();
-                let run = ui
-                    .add_enabled(!self.command.trim().is_empty(), primary("开始执行"))
-                    .clicked();
-                (cancel, run)
-            })
-            .inner
+            dialog_actions(
+                ui,
+                "取消",
+                primary("开始执行"),
+                !self.command.trim().is_empty(),
+            )
         });
         if modal.should_close() || modal.inner.0 {
             self.open = false;
@@ -207,6 +258,7 @@ struct App {
     serial: u64,
     scroll: bool,
     manager: Manager,
+    home: Docks,
     store: Store,
     commands: commands::Library,
     prefs: Option<preferences::Preferences>,
@@ -224,15 +276,14 @@ impl App {
             .thread_name("rustssh")
             .enable_all()
             .build()?;
-        let mut manager = Manager::default();
-        manager.visible = store.settings.show_manager;
         Ok(Self {
             tabs: vec![],
             splits: Splits::default(),
             active: 0,
             serial: 0,
             scroll: false,
-            manager,
+            manager: Manager::default(),
+            home: Docks::default(),
             store,
             commands: Default::default(),
             prefs: None,
@@ -255,6 +306,7 @@ impl App {
         self.active = self.serial;
         self.splits.maximized = None;
         let mut t = Tab::start(self.active, req, self.size, self.rt.handle(), ctx);
+        t.docks = self.home;
         t.terminal.configure(&self.store.settings.terminal);
         self.tabs.push(t);
         self.scroll = true;
@@ -331,16 +383,20 @@ impl App {
     fn perform(&mut self, ctx: &egui::Context, a: Action) {
         match a {
             Action::New => self.manager.new_profile(),
-            Action::Commands => {
-                if self.commands.open == Some(self.active) {
-                    self.commands.open = None;
+            Action::Commands | Action::Files | Action::Monitor | Action::Tool(_) => {
+                let mut docks = self.docks();
+                match a {
+                    Action::Monitor => docks.monitor = !docks.monitor,
+                    Action::Files => docks.toggle(Tool::Files),
+                    Action::Commands => docks.toggle(Tool::Commands),
+                    Action::Tool(tool) => docks.tool = tool,
+                    _ => unreachable!(),
+                }
+                if let Some(i) = self.index(self.active) {
+                    self.tabs[i].docks = docks;
+                    self.tabs[i].sync_panels(true);
                 } else {
-                    self.commands.open = Some(self.active);
-                    if let Some(i) = self.index(self.active)
-                        && let Some(s) = &mut self.tabs[i].session
-                    {
-                        s.files.visible = false;
-                    }
+                    self.home = docks;
                 }
             }
             Action::Fill(index) => {
@@ -378,18 +434,6 @@ impl App {
                 prefs.normalize();
                 if prefs != self.store.settings.terminal {
                     self.save_preferences(prefs);
-                }
-            }
-            Action::Files | Action::Monitor => {
-                if let Some(i) = self.index(self.active)
-                    && let Some(s) = &mut self.tabs[i].session
-                {
-                    if matches!(a, Action::Monitor) {
-                        s.monitor.toggle();
-                    } else {
-                        self.commands.open = None;
-                        s.files.toggle();
-                    }
                 }
             }
             Action::Manager => self.manager.visible = true,
@@ -577,13 +621,7 @@ impl App {
                     );
                 }
                 ui.label(format!("将中断 {n} 个会话，正在运行的命令可能停止。"));
-                ui.horizontal(|ui| {
-                    (
-                        ui.button("  取消  ").clicked(),
-                        ui.add(primary("确认断开")).clicked(),
-                    )
-                })
-                .inner
+                dialog_actions(ui, "取消", danger("确认断开"), true)
             });
             if m.inner.0 || m.should_close() {
                 self.closing = None;
@@ -611,295 +649,6 @@ impl App {
             self.tabs[i].dialogs(ctx, &self.store);
         }
     }
-    fn panels(&mut self, ui: &mut Ui) {
-        let mut action = None;
-        let id = self.active;
-        let current = self.current();
-        let waiting = current.is_some_and(Tab::waiting);
-        let idle = current.is_none_or(|t| t.session.is_none()) && !waiting;
-        egui::Panel::top("toolbar")
-            .frame(
-                Frame::NONE
-                    .fill(Color::WHITE)
-                    .inner_margin(Margin::symmetric(16, 9)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let compact = ui.available_width() < 760.;
-                    if compact {
-                        ui.spacing_mut().item_spacing.x = 4.;
-                    }
-                    let (logo, _) = ui.allocate_exact_size(vec2(30., 30.), egui::Sense::hover());
-                    mark(ui.painter(), logo, BLUE, Color::WHITE);
-                    if !compact {
-                        ui.label(RichText::new("RustSSH").size(20.).strong().color(INK));
-                    }
-                    ui.separator();
-                    if ui
-                        .add(primary("连接管理器"))
-                        .on_hover_text("Ctrl+T")
-                        .clicked()
-                    {
-                        action = Some(Action::Manager);
-                    }
-                    if ui.button("＋ 新建连接").on_hover_text("Ctrl+N").clicked() {
-                        action = Some(Action::New);
-                    }
-                    if ui.button("批量命令").clicked() {
-                        action = Some(Action::Batch);
-                    }
-                    if current.is_some() {
-                        ui.menu_button("分屏", |ui| self.split_menu(ui, &mut action));
-                    }
-                    if let Some(t) = current
-                        && t.live
-                        && let Some(s) = &t.session
-                    {
-                        if ui
-                            .selectable_label(s.files.visible, "远程文件")
-                            .on_hover_text("展开或收起 SFTP 面板")
-                            .clicked()
-                        {
-                            action = Some(Action::Files);
-                        }
-                        if ui
-                            .selectable_label(s.monitor.visible, "系统监控")
-                            .on_hover_text("使用独立 SSH 通道读取 Linux 资源用量")
-                            .clicked()
-                        {
-                            action = Some(Action::Monitor);
-                        }
-                    }
-                    if ui
-                        .selectable_label(self.commands.open == Some(id), "常用命令")
-                        .clicked()
-                    {
-                        action = Some(Action::Commands);
-                    }
-                    if ui
-                        .button("设置")
-                        .on_hover_text("终端字体、配色和滚动历史")
-                        .clicked()
-                    {
-                        action = Some(Action::Settings);
-                    }
-                    if current.is_some() && ui.available_width() > 150. {
-                        if ui
-                            .button("复制会话")
-                            .on_hover_text("Ctrl+Shift+D")
-                            .clicked()
-                        {
-                            action = Some(Action::Duplicate(id));
-                        }
-                        if ui
-                            .button(if waiting {
-                                "取消重连"
-                            } else if idle {
-                                "重新连接"
-                            } else {
-                                "断开连接"
-                            })
-                            .clicked()
-                        {
-                            action = Some(if idle {
-                                Action::Retry(id)
-                            } else {
-                                Action::Close(Close::Disconnect(id))
-                            });
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.available_width() > 58. {
-                            ui.colored_label(QUIET, concat!("v", env!("CARGO_PKG_VERSION")));
-                        }
-                    });
-                });
-            });
-        egui::Panel::bottom("status")
-            .frame(
-                Frame::NONE
-                    .fill(LIGHT)
-                    .inner_margin(Margin::symmetric(16, 6)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(10., 12.), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(r.center(), 4., current.map_or(QUIET, Tab::dot));
-                    ui.colored_label(INK, current.map_or("未连接", |t| t.status));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (w, h) = current.map_or(self.size, |t| t.terminal.size);
-                        ui.colored_label(QUIET, format!("{w} × {h}"));
-                        ui.separator();
-                        ui.colored_label(QUIET, "UTF-8   ·   SSH2");
-                        ui.separator();
-                        ui.colored_label(
-                            QUIET,
-                            format!("{} 个会话", self.tabs.iter().filter(|t| t.live).count()),
-                        );
-                        if let Some(t) = current {
-                            ui.add(egui::Label::new(t.profile.label()).truncate());
-                        }
-                    });
-                });
-            });
-        if !self.tabs.is_empty() {
-            egui::Panel::top("tabs")
-                .show_separator_line(false)
-                .frame(
-                    Frame::NONE
-                        .fill(Color::from_rgb(225, 232, 242))
-                        .inner_margin(Margin::symmetric(8, 4)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button(" ＋ ").on_hover_text("打开连接管理器").clicked() {
-                            action = Some(Action::Manager);
-                        }
-                        let tab_width =
-                            (ui.available_width() / self.tabs.len() as f32 - 3.).clamp(96., 157.);
-                        egui::ScrollArea::horizontal()
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.x = 3.;
-                                for t in &self.tabs {
-                                    let tid = t.id;
-                                    let active = tid == id;
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        vec2(tab_width, 32.),
-                                        egui::Sense::hover(),
-                                    );
-                                    let mut body = rect;
-                                    body.max.x -= 26.;
-                                    let resp = ui
-                                        .interact(
-                                            body,
-                                            egui::Id::unique(("tab", tid)),
-                                            egui::Sense::click_and_drag(),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{}\n{}   {}",
-                                            t.profile.name,
-                                            t.profile.label(),
-                                            t.status
-                                        ));
-                                    if active && self.scroll {
-                                        ui.scroll_to_rect(rect, None);
-                                    }
-                                    if resp.clicked() {
-                                        action = Some(Action::Select(tid));
-                                    }
-                                    if resp.middle_clicked() {
-                                        action = Some(Action::Close(Close::One(tid)));
-                                    }
-                                    resp.dnd_set_drag_payload(tid);
-                                    let over = resp.dnd_hover_payload::<u64>().is_some();
-                                    if let Some(source) = resp.dnd_release_payload::<u64>() {
-                                        action = Some(Action::Move(*source, tid));
-                                    }
-                                    let fg = if active { Color::WHITE } else { INK };
-                                    let p = ui.painter_at(rect);
-                                    p.rect_filled(
-                                        rect,
-                                        5.,
-                                        if active {
-                                            BG
-                                        } else if resp.hovered() {
-                                            Color::WHITE
-                                        } else {
-                                            LIGHT
-                                        },
-                                    );
-                                    if over {
-                                        p.line_segment(
-                                            [rect.left_top(), rect.left_bottom()],
-                                            (3., BLUE),
-                                        );
-                                    }
-                                    p.circle_filled(
-                                        rect.left_center() + vec2(12., 0.),
-                                        4.,
-                                        t.dot(),
-                                    );
-                                    p.with_clip_rect(body.intersect(ui.clip_rect())).text(
-                                        rect.left_center() + vec2(23., 0.),
-                                        Align2::LEFT_CENTER,
-                                        if t.pending() {
-                                            format!("待确认 · {}", t.profile.name)
-                                        } else if self.splits.grouped(tid) {
-                                            format!("分屏 · {}", t.profile.name)
-                                        } else {
-                                            t.profile.name.clone()
-                                        },
-                                        FontId::proportional(14.),
-                                        fg,
-                                    );
-                                    let close = ui.interact(
-                                        Rect::from_min_max(body.right_top(), rect.right_bottom()),
-                                        egui::Id::unique(("close", tid)),
-                                        egui::Sense::click(),
-                                    );
-                                    p.text(
-                                        close.rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        "×",
-                                        FontId::proportional(18.),
-                                        if close.hovered() { RED } else { fg },
-                                    );
-                                    if close.clicked() {
-                                        action = Some(Action::Close(Close::One(tid)));
-                                    }
-                                    resp.context_menu(|ui| {
-                                        if active {
-                                            ui.menu_button("分屏", |ui| {
-                                                self.split_menu(ui, &mut action)
-                                            });
-                                        } else if !self.splits.grouped(tid) {
-                                            for (label, axis) in [
-                                                ("加入当前会话右侧", Axis::Columns),
-                                                ("加入当前会话下方", Axis::Rows),
-                                            ] {
-                                                if ui.button(label).clicked() {
-                                                    action = Some(Action::Split(axis, Some(tid)));
-                                                    ui.close();
-                                                }
-                                            }
-                                        }
-                                        for (label, cmd) in [
-                                            ("复制会话", Action::Duplicate(tid)),
-                                            (
-                                                if t.waiting() {
-                                                    "取消重连"
-                                                } else if t.session.is_some() {
-                                                    "断开连接"
-                                                } else {
-                                                    "重新连接"
-                                                },
-                                                if t.session.is_some() || t.waiting() {
-                                                    Action::Close(Close::Disconnect(tid))
-                                                } else {
-                                                    Action::Retry(tid)
-                                                },
-                                            ),
-                                            ("关闭标签", Action::Close(Close::One(tid))),
-                                            ("关闭其他标签", Action::Close(Close::Others(tid))),
-                                        ] {
-                                            if ui.button(label).clicked() {
-                                                action = Some(cmd);
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-                    });
-                });
-        }
-        self.scroll = false;
-        if let Some(a) = action {
-            self.perform(ui.ctx(), a);
-        }
-    }
     fn screen(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
@@ -916,37 +665,7 @@ impl App {
             return;
         }
         self.splits.visible.clear();
-        let center = rect.center() - vec2(0., 12.);
-        let p = ui.painter();
-        mark(
-            p,
-            Rect::from_center_size(center - vec2(0., 63.), vec2(60., 60.)),
-            Color::from_rgb(30, 49, 77),
-            Color::from_rgb(125, 183, 255),
-        );
-        p.text(
-            center,
-            Align2::CENTER_CENTER,
-            "连接到服务器",
-            FontId::proportional(23.),
-            Color::WHITE,
-        );
-        p.text(
-            center + vec2(0., 35.),
-            Align2::CENTER_CENTER,
-            "Ctrl+N  新建连接      Ctrl+T  连接管理器",
-            FontId::proportional(14.),
-            Color::from_rgb(157, 175, 202),
-        );
-        if ui
-            .put(
-                Rect::from_center_size(center + vec2(0., 90.), vec2(176., 38.)),
-                primary("打开连接管理器"),
-            )
-            .clicked()
-        {
-            self.manager.visible = true;
-        }
+        self.welcome(ui, rect);
     }
     fn editing(ctx: &egui::Context, id: u64) -> bool {
         Self::text_fields(id)
@@ -1021,54 +740,14 @@ impl App {
                 self.manager.begin_new();
             }
         }
-        self.panels(ui);
-        for tab in &mut self.tabs {
-            if let Some(s) = &mut tab.session {
-                s.monitor.set_active(tab.id == self.active);
-            }
-        }
-        let allow = !self.blocked() && !egui::Popup::is_any_open(&ctx);
-        let wide = ui.available_width() >= 960.;
-        let mut action = None;
-        let mut live = false;
-        if let Some(i) = self.index(self.active)
-            && self.tabs[i].live
-            && let Some(s) = &mut self.tabs[i].session
-        {
-            live = true;
-            if wide {
-                s.monitor.show(ui, self.active);
-            }
-            if s.files.show(ui, self.active, allow) {
-                action = Some(Action::Commands);
-            }
-            if s.files.visible && self.commands.open == Some(self.active) {
-                self.commands.open = None;
-            }
-        }
-        if self.commands.open == Some(self.active) {
-            action = self.commands.show(ui, &mut self.store, self.active, live);
-        }
-        if let Some(i) = self.index(self.active) {
-            let t = &mut self.tabs[i];
-            if !wide
-                && live
-                && let Some(s) = &mut t.session
-            {
-                s.monitor.show(ui, self.active);
-            }
-            t.terminal.search_bar(ui, self.active, allow);
-        }
-        if let Some(a) = action {
-            self.perform(&ctx, a);
-        }
+        self.workspace(ui);
         let bg = if self.tabs.is_empty() {
-            BG
+            palette::NIGHT
         } else {
             self.store.settings.terminal.theme.background()
         };
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(bg).inner_margin(12))
+            .frame(Frame::NONE.fill(bg).inner_margin(10))
             .show(ui, |ui| self.screen(ui));
         self.dialogs(&ctx);
     }
@@ -1091,13 +770,52 @@ impl eframe::App for App {
 }
 
 struct StartupError(String);
+impl StartupError {
+    fn show(&self, ui: &mut Ui) {
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(LIGHT))
+            .show(ui, |ui| {
+                egui::Area::new(egui::Id::unique("startup-error"))
+                    .anchor(Align2::CENTER_CENTER, vec2(0., 0.))
+                    .movable(false)
+                    .show(ui.ctx(), |ui| {
+                        dialog_frame().show(ui, |ui| {
+                            ui.set_width(460.);
+                            ui.horizontal(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(24., 24.), egui::Sense::hover());
+                                mark(ui.painter(), r, palette::PRIMARY, Color::WHITE);
+                                ui.label(
+                                    RichText::new("无法打开本地数据")
+                                        .size(20.)
+                                        .strong()
+                                        .color(INK),
+                                );
+                            });
+                            ui.add_space(6.);
+                            egui::ScrollArea::vertical()
+                                .max_height(170.)
+                                .show(ui, |ui| {
+                                    ui.colored_label(RED, &self.0);
+                                });
+                            ui.colored_label(
+                                QUIET,
+                                "请确认程序目录可写，并关闭正在使用同一 data 目录的其他实例。",
+                            );
+                            ui.separator();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(primary("关闭")).clicked() {
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            });
+                        });
+                    });
+            });
+    }
+}
 impl eframe::App for StartupError {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("无法打开本地数据");
-            ui.label(&self.0);
-            ui.label("请检查 EXE 所在文件夹是否可写，并确认没有其他实例在使用同一个 data 目录。");
-        });
+        self.show(ui);
     }
 }
 
@@ -1121,12 +839,10 @@ fn configure(ctx: &egui::Context) {
     preferences::install(&mut fonts);
     ctx.set_fonts(fonts);
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = vec2(9., 7.);
+        s.spacing.item_spacing = vec2(8., 6.);
+        s.spacing.button_padding = vec2(7., 4.);
         s.spacing.interact_size.y = 24.;
-        s.visuals.override_text_color = Some(INK);
-        s.visuals.selection.bg_fill = Color::from_rgb(190, 219, 255);
-        s.visuals.selection.stroke.color = Color::WHITE;
-        s.visuals.extreme_bg_color = LIGHT;
+        palette::apply(s);
     });
 }
 
@@ -1134,6 +850,10 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustSSH")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustssh.png"))
+                    .expect("valid bundled RustSSH icon"),
+            )
             .with_drag_and_drop(true)
             .with_inner_size([1080., 700.])
             .with_min_inner_size([680., 460.]),

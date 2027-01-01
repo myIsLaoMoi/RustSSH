@@ -81,10 +81,23 @@ impl Terminal {
         let Some(find) = &mut self.find else { return };
         let mut close = false;
         egui::Panel::top(("find", id))
-            .frame(egui::Frame::NONE.fill(crate::LIGHT).inner_margin(5))
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::palette::SURFACE)
+                    .inner_margin(5),
+            )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.;
+                    if ui.available_width() > 475. {
+                        let (r, _) = ui.allocate_exact_size(vec2(22., 22.), egui::Sense::hover());
+                        crate::widgets::Icon::Search.paint(
+                            ui.painter(),
+                            r.center(),
+                            16.,
+                            crate::BLUE,
+                        );
+                    }
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut find.query)
                             .id(search_id(id))

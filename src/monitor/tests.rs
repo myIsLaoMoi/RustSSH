@@ -26,6 +26,9 @@ pub(crate) fn response(cmd: &[u8], tick: u64) -> Option<String> {
         .map(|processes| demo(tick, processes))
 }
 impl Panel {
+    pub(crate) fn sampling(&self) -> bool {
+        self.tx.borrow().seconds > 0
+    }
     pub(crate) fn reading(&self) -> Option<f32> {
         self.history.back()?.cpu
     }
@@ -114,9 +117,8 @@ fn process_sorting_and_bounds() {
 #[test]
 fn inactive_and_stale_samples_never_mix() {
     let (mut p, mut service) = pair(Default::default());
-    p.set_active(true);
     assert_eq!(service.settings.borrow().seconds, 0);
-    p.toggle();
+    p.set_active(true);
     let cfg = *service.settings.borrow_and_update();
     assert_eq!(cfg.seconds, 2);
     assert!(!cfg.processes);
@@ -140,7 +142,7 @@ fn inactive_and_stale_samples_never_mix() {
     p.interval = 5;
     p.configure();
     assert_eq!(service.settings.borrow().seconds, 5);
-    p.toggle();
+    p.set_active(false);
     assert_eq!(service.settings.borrow().seconds, 0);
 }
 #[test]
@@ -157,7 +159,6 @@ fn resize_and_collapse_monitor() {
     let ctx = egui::Context::default();
     let (mut p, _service) = pair(ctx.clone());
     p.set_active(true);
-    p.toggle();
     p.sample = Some(sample(2));
     let frame = |p: &mut Panel, events: Vec<Event>| {
         let input = egui::RawInput {
@@ -167,7 +168,9 @@ fn resize_and_collapse_monitor() {
         };
         let mut left = 0.;
         ctx.run_ui(input, |ui| {
-            p.show(ui, 1);
+            if p.active {
+                show(ui, "localhost", "已连接", Some(p));
+            }
             left = ui.available_rect_before_wrap().left();
             egui::CentralPanel::default().show(ui, |_| {});
         })
@@ -189,6 +192,6 @@ fn resize_and_collapse_monitor() {
     frame(&mut p, vec![Event::PointerMoved(wider)]);
     frame(&mut p, vec![button(wider, false)]);
     assert!(frame(&mut p, vec![]) > start + 60.);
-    p.toggle();
+    p.set_active(false);
     assert!(frame(&mut p, vec![]) < 1.);
 }

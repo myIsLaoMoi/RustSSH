@@ -1,5 +1,6 @@
 use super::*;
 mod splits;
+mod workspace;
 use russh::{
     Channel, ChannelId, Pty,
     keys::{Algorithm, HashAlg, PrivateKey},
@@ -674,7 +675,7 @@ async fn refused_sftp_leaves_shell_alive() {
     let mut f = fixture("fixture", false).await;
     f.trust.send(true).unwrap();
     assert!(matches!(next(&mut f.client).await, Event::Ready));
-    f.client.files.toggle();
+    f.client.files.set_visible(true);
     wait_files(&mut f.client, files::Panel::refused).await;
     f.client.input.send(b"alive".to_vec()).await.unwrap();
     assert!(matches!(next(&mut f.client).await,Event::Data(b) if b==b"alive"));
@@ -696,7 +697,7 @@ fn files_and_shell_share_authenticated_connection() {
     attempted.store(false, Ordering::SeqCst);
     let s = app.tabs[0].session.as_mut().unwrap();
     app.rt.block_on(async {
-        s.files.toggle();
+        assert!(s.files.is_visible());
         wait_files(s, files::Panel::listed).await;
         let dest = dir.0.join("demo.txt");
         s.files.download_demo(dest.clone());
@@ -715,7 +716,7 @@ async fn rejected_monitor_does_not_end_shell() {
     let client = &mut f.client;
     assert!(matches!(next(client).await, Event::Ready));
     client.monitor.set_active(true);
-    client.monitor.toggle();
+
     timeout(Duration::from_secs(4), async {
         loop {
             client.monitor.poll();
@@ -745,8 +746,8 @@ fn monitor_and_sftp_share_session_and_pause_when_hidden() {
     );
     wait_for(&mut app, &ctx, |a| a.tabs[0].live);
     auth.store(false, Ordering::SeqCst);
-    app.perform(&ctx, Action::Monitor);
-    app.perform(&ctx, Action::Files);
+    assert!(app.docks().monitor);
+    assert_eq!(app.docks().tool, Tool::Files);
     wait_for(&mut app, &ctx, |a| {
         let s = a.tabs[0].session.as_ref().unwrap();
         s.files.listed() && s.monitor.has_data()
@@ -763,7 +764,10 @@ fn monitor_and_sftp_share_session_and_pause_when_hidden() {
     app.perform(&ctx, Action::Duplicate(1));
     wait_for(&mut app, &ctx, |a| a.tabs[1].live);
     assert!(!app.tabs[0].session.as_ref().unwrap().monitor.has_data());
-    assert!(!app.tabs[1].session.as_ref().unwrap().monitor.visible);
+    assert!(app.tabs[1].docks.monitor);
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[1].session.as_ref().unwrap().monitor.has_data()
+    });
     app.perform(&ctx, Action::Select(1));
     wait_for(&mut app, &ctx, |a| {
         a.tabs[0].session.as_ref().unwrap().monitor.has_data()
@@ -834,11 +838,11 @@ fn command_inserts_only_into_active_session_and_waits_for_enter() {
         assert!(matches!(next(second).await,Event::Data(d) if d==b"\r"));
     });
     app.perform(&ctx, Action::Files);
-    assert!(app.commands.open.is_none());
-    assert!(app.tabs[1].session.as_ref().unwrap().files.visible);
+    assert_eq!(app.docks().tool, Tool::Files);
+    assert!(app.tabs[1].session.as_ref().unwrap().files.is_visible());
     app.perform(&ctx, Action::Commands);
-    assert!(!app.tabs[1].session.as_ref().unwrap().files.visible);
-    assert_eq!(app.commands.open, Some(2));
+    assert!(!app.tabs[1].session.as_ref().unwrap().files.is_visible());
+    assert_eq!(app.docks().tool, Tool::Commands);
 }
 
 #[test]

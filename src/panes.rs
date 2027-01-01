@@ -106,7 +106,8 @@ impl App {
     }
 
     pub(super) fn draw_panes(&mut self, ui: &mut Ui, rect: Rect, cell: Vec2, font: FontId) {
-        let grouped = self.splits.layout(ui, self.active, rect);
+        let theme = self.store.settings.terminal.theme;
+        let grouped = self.splits.layout(ui, self.active, rect, theme.light());
         let maximized = self.splits.maximized == Some(self.active);
         let compact = grouped && self.splits.visible.len() == 1 && !maximized;
         let ctx = ui.ctx().clone();
@@ -121,7 +122,7 @@ impl App {
             let mut body = bounds;
             if grouped {
                 let bar = Rect::from_min_size(bounds.min, vec2(bounds.width(), 26.));
-                if let Some(a) = header(&mut pane, bar, t, focused, maximized, compact) {
+                if let Some(a) = header(&mut pane, bar, t, focused, maximized, compact, theme) {
                     action = Some(a);
                 }
                 body.min.y += 30.;
@@ -151,13 +152,17 @@ impl App {
                 }
             } else {
                 let painter = pane.painter_at(body);
-                painter.rect_filled(body, 0., BG);
+                let (surface, tint, detail) = if theme.light() {
+                    (palette::TINT, BLUE, QUIET)
+                } else {
+                    (theme.selection().0, theme.ansi(12), theme.ansi(8))
+                };
                 if body.height() > 165. {
                     mark(
                         &painter,
                         Rect::from_center_size(body.center() - vec2(0., 46.), vec2(48., 48.)),
-                        Color::from_rgb(30, 49, 77),
-                        Color::from_rgb(125, 183, 255),
+                        surface,
+                        tint,
                     );
                 }
                 painter.text(
@@ -165,14 +170,14 @@ impl App {
                     Align2::CENTER_CENTER,
                     t.status,
                     FontId::proportional(18.),
-                    Color::WHITE,
+                    theme.foreground(),
                 );
                 painter.text(
                     body.center() + vec2(0., 25.),
                     Align2::CENTER_CENTER,
                     t.profile.label(),
                     FontId::proportional(13.),
-                    Color::from_rgb(157, 175, 202),
+                    detail,
                 );
             }
         }
@@ -189,14 +194,27 @@ fn header(
     focused: bool,
     maximized: bool,
     compact: bool,
+    theme: preferences::Theme,
 ) -> Option<Action> {
     let p = ui.painter_at(rect);
-    let bg = if focused {
-        BLUE
-    } else {
-        Color::from_rgb(42, 57, 78)
+    let (bg, fg) = match (theme.light(), focused) {
+        (true, true) => (palette::TINT, BLUE),
+        (true, false) => (palette::STRIP, QUIET),
+        (false, true) => (theme.selection().0, Color::WHITE),
+        (false, false) => (
+            theme.background().lerp_to_gamma(Color::WHITE, 0.10),
+            theme.foreground(),
+        ),
     };
     p.rect_filled(rect, 3., bg);
+    if focused {
+        let line = if theme.light() {
+            palette::ACCENT
+        } else {
+            theme.ansi(12)
+        };
+        p.hline(rect.x_range().shrink(2.), rect.bottom() - 1., (2., line));
+    }
     p.circle_filled(rect.left_center() + vec2(12., 0.), 4., t.dot());
     let mut title = rect;
     title.max.x -= 64.;
@@ -212,7 +230,7 @@ fn header(
         Align2::LEFT_CENTER,
         format!("#{}   {}    {}", t.id, label, t.profile.label()),
         FontId::proportional(13.),
-        Color::WHITE,
+        fg,
     );
     let response = ui
         .interact(title, ui.scope_id().with("title"), Sense::click())
@@ -230,7 +248,14 @@ fn header(
             .interact(area, ui.scope_id().with(name), Sense::click())
             .on_hover_text(hint);
         if r.hovered() {
-            p.rect_filled(area, 3., Color::from_white_alpha(36));
+            let tint = if name == "close" {
+                RED
+            } else if theme.light() {
+                palette::PRESSED
+            } else {
+                Color::from_white_alpha(36)
+            };
+            p.rect_filled(area, 3., tint);
         }
         if name == "close" {
             p.text(
@@ -238,11 +263,11 @@ fn header(
                 Align2::CENTER_CENTER,
                 "×",
                 FontId::proportional(18.),
-                Color::WHITE,
+                if r.hovered() { Color::WHITE } else { fg },
             );
         } else {
             let icon = Rect::from_center_size(area.center(), vec2(11., 9.));
-            let stroke = (1., Color::WHITE);
+            let stroke = (1., fg);
             if maximized {
                 p.rect_stroke(
                     icon.translate(vec2(2., -2.)),
