@@ -2,7 +2,7 @@ mod browser;
 mod windows;
 use super::*;
 use crate::{BLUE, INK, LIGHT, QUIET, RED, danger, dialog, dialog_actions, palette, primary};
-pub use browser::{browser, empty_queue};
+pub use browser::{browser, empty_queue, list_id};
 use egui::{
     Align, Align2, Button, Color32, FontId, Frame, Key, Layout, Margin, Rect, RichText, ScrollArea,
     Sense, TextEdit, Ui, vec2,
@@ -37,6 +37,20 @@ struct PreviewState {
     closed: bool,
 }
 
+// A large selection should cost only as much layout work as the visible rows.
+fn removal_list<T>(ui: &mut Ui, items: &[T], text: impl Fn(&T) -> &str) {
+    let height = ui.text_style_height(&egui::TextStyle::Body);
+    ScrollArea::vertical()
+        .max_height(148.)
+        .show_rows(ui, height, items.len(), |ui, range| {
+            for item in &items[range] {
+                let line = text(item);
+                ui.add(egui::Label::new(line).truncate())
+                    .on_hover_text(line);
+            }
+        });
+}
+
 pub(super) fn bytes(n: u64) -> String {
     let mut value = n as f64;
     for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
@@ -66,7 +80,7 @@ enum Act {
     Create,
     Folder,
     Rename,
-    Remove,
+    Remove(RemoveMode),
     Mode,
     Edit,
     Preview,
@@ -78,6 +92,8 @@ enum Act {
 enum Sheet {
     Input(Act, String, String),
     Confirm(Act, Vec<String>),
+    Remove(RemoveMode, Vec<Target>),
+    Report(remove::Report),
     Upload(String, Vec<PathBuf>),
     Overwrite(u64, String, oneshot::Sender<bool>),
 }
@@ -99,6 +115,8 @@ pub struct Panel {
     endpoint: String,
     visible: bool,
     busy: bool,
+    stop_removal: Option<Arc<AtomicBool>>,
+    removal_summary: String,
     reload: bool,
     path: String,
     dir: String,
@@ -107,6 +125,7 @@ pub struct Panel {
     directories: usize,
     reveal_directory: bool,
     selected: HashSet<String>,
+    marquee: Option<browser::Marquee>,
     anchor: Option<usize>,
     hidden: bool,
     open_queue: bool,
@@ -137,6 +156,8 @@ impl Panel {
             endpoint,
             visible: false,
             busy: false,
+            stop_removal: None,
+            removal_summary: String::new(),
             reload: false,
             path: String::new(),
             dir: String::new(),
@@ -145,6 +166,7 @@ impl Panel {
             directories: 0,
             reveal_directory: false,
             selected: HashSet::new(),
+            marquee: None,
             anchor: None,
             hidden: false,
             open_queue: false,
@@ -204,11 +226,15 @@ impl Panel {
             .rows
             .partition_point(|&i| self.entries[i].attr.is_dir());
         self.anchor = None;
+        self.marquee = None;
     }
     pub fn take_queue_request(&mut self) -> bool {
         std::mem::take(&mut self.open_queue)
     }
     pub fn set_visible(&mut self, visible: bool) {
+        if !visible {
+            self.marquee = None;
+        }
         if visible && !self.visible && self.dir.is_empty() && !self.busy && self.issue.is_empty() {
             self.go(".".into());
         }
@@ -220,7 +246,9 @@ impl Panel {
             return;
         }
         self.busy = true;
+        self.marquee = None;
         self.issue.clear();
+        self.removal_summary.clear();
         self.message = "正在读取目录…".into();
         let _ = self.tx.send(Cmd::List(path));
     }
@@ -378,6 +406,20 @@ impl Panel {
                         self.issue = format!("操作失败：{e:#}");
                     }
                 }
+                Update::Removing(message) => self.message = message,
+                Update::Removed(result) => {
+                    self.stop_removal = None;
+                    self.busy = false;
+                    self.selected.clear();
+                    self.refresh();
+                    match result {
+                        Ok(report) if report.failed + report.skipped + report.unfinished > 0 => {
+                            self.sheets.push_back(Sheet::Report(report));
+                        }
+                        Ok(report) => self.removal_summary = report.summary(),
+                        Err(e) => self.issue = format!("删除失败：{e:#}"),
+                    }
+                }
                 Update::Question(id, body, tx) => {
                     self.sheets.push_back(Sheet::Overwrite(id, body, tx));
                     if let Some(j) = self.row(id) {
@@ -488,18 +530,31 @@ impl Panel {
         self.tasks.get_mut(i)
     }
     fn action(&mut self, ctx: &egui::Context, act: Act) {
-        let names: Vec<_> = self
+        self.removal_summary.clear();
+        self.issue.clear();
+        let selected = self
             .entries
             .iter()
-            .filter(|e| self.selected.contains(&e.name))
-            .map(|e| child(&self.dir, &e.name))
-            .collect();
+            .filter(|e| self.selected.contains(&e.name));
+        if let Act::Remove(mode) = act {
+            let items: Vec<_> = selected
+                .map(|e| Target {
+                    path: child(&self.dir, &e.name),
+                    directory: e.attr.is_dir(),
+                })
+                .collect();
+            if !items.is_empty() && (mode == RemoveMode::Plain || items.iter().any(|t| t.directory))
+            {
+                self.sheets.push_back(Sheet::Remove(mode, items));
+            }
+            return;
+        }
+        let names: Vec<_> = selected.map(|e| child(&self.dir, &e.name)).collect();
         let first = names.first().cloned().unwrap_or_default();
         let entry = self
             .entries
             .iter()
             .find(|e| self.selected.contains(&e.name));
-        self.issue.clear();
         match act {
             Act::Reset => {
                 let _ = self.tx.send(Cmd::Reset);
@@ -546,10 +601,8 @@ impl Panel {
             }
             Act::Preview if !first.is_empty() => self.enqueue(first, Work::Preview),
             Act::Preview => (),
-            Act::Remove | Act::Edit if !names.is_empty() => {
-                self.sheets.push_back(Sheet::Confirm(act, names))
-            }
-            Act::Remove | Act::Edit => (),
+            Act::Edit if !names.is_empty() => self.sheets.push_back(Sheet::Confirm(act, names)),
+            Act::Remove(_) | Act::Edit => (),
             Act::Copy => ctx.copy_text(names.join("\r\n")),
         }
     }
@@ -596,16 +649,42 @@ impl Panel {
                 ui.colored_label(QUIET, "同名文件会单独询问。中断后重新选择同一文件可续传。");
                 *button = "开始上传";
             }
+            Sheet::Remove(mode, items) => {
+                let dirs = items.iter().filter(|item| item.directory).count();
+                if *mode == RemoveMode::Recursive {
+                    ui.heading("确认递归删除？");
+                    let others = items.len() - dirs;
+                    ui.label(if others == 0 {
+                        format!("已选 {dirs} 个目录")
+                    } else {
+                        format!("已选 {dirs} 个目录、{others} 个文件或链接")
+                    });
+                    ui.colored_label(RED, "将永久删除所选项目及目录内的全部内容，包括子目录和隐藏文件。仅删除链接本身。此操作无法撤销。");
+                    *button = "确认递归删除";
+                } else {
+                    ui.heading(format!("删除 {} 项？", items.len()));
+                    ui.colored_label(
+                        RED,
+                        "将永久删除远端文件、链接或空目录，无法撤销。非空目录会跳过。",
+                    );
+                    *button = "确认删除";
+                }
+                removal_list(ui, items, |item| &item.path);
+            }
+            Sheet::Report(report) => {
+                ui.heading("删除结果");
+                ui.label(report.summary());
+                ui.colored_label(
+                    QUIET,
+                    format!(
+                        "含目录内容共删除 {} 项，已删除的内容无法恢复。",
+                        report.deleted
+                    ),
+                );
+                removal_list(ui, &report.details, String::as_str);
+            }
             Sheet::Confirm(act, paths) => {
                 match act {
-                    Act::Remove => {
-                        ui.heading(format!("删除 {} 项？", paths.len()));
-                        ui.colored_label(
-                            RED,
-                            "将永久删除远端文件或空目录，无法撤销。非空目录会保留。",
-                        );
-                        *button = "确认删除";
-                    }
                     Act::Edit => {
                         ui.heading("在内置编辑器中打开？");
                         ui.label("创建本地 .txt 明文副本。保存后自动替换远端文件，检测到远端内容变化时停止回传。");
@@ -639,7 +718,7 @@ impl Panel {
                     }
                     _ => (),
                 }
-                if matches!(act, Act::Remove | Act::Edit) {
+                if matches!(act, Act::Edit) {
                     ScrollArea::vertical().max_height(145.).show(ui, |ui| {
                         for p in paths.iter() {
                             ui.label(p);
@@ -665,7 +744,16 @@ impl Panel {
             ui.set_width(462.);
             ui.colored_label(QUIET, &self.endpoint);
             Self::sheet_body(ui, sheet, &self.dir, &mut valid, &mut button);
-            let submit = if matches!(sheet, Sheet::Confirm(Act::Remove, _) | Sheet::Overwrite(..)) {
+            if matches!(sheet, Sheet::Report(_)) {
+                ui.separator();
+                let close = ui
+                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(primary("关闭")).clicked()
+                    })
+                    .inner;
+                return (close, false);
+            }
+            let submit = if matches!(sheet, Sheet::Remove(..) | Sheet::Overwrite(..)) {
                 danger(button)
             } else {
                 primary(button)
@@ -688,8 +776,15 @@ impl Panel {
                         };
                         self.change(op);
                     }
+                    Sheet::Remove(mode, items) => {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        self.stop_removal = Some(stop.clone());
+                        self.busy = true;
+                        self.message = "正在删除…".into();
+                        let _ = self.tx.send(Cmd::Remove(Removal { items, mode, stop }));
+                    }
+                    Sheet::Report(_) => (),
                     Sheet::Confirm(act, paths) => match act {
-                        Act::Remove => self.change(Change::Remove(paths)),
                         Act::Edit => self.enqueue(paths[0].clone(), Work::Edit),
                         Act::Cd => return cwd::cd(&paths[0]).unwrap_or_default().into_bytes(),
                         Act::Query => {

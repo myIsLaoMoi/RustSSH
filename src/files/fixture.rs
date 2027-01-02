@@ -31,6 +31,12 @@ fn key(h: &SftpHandle) -> &str {
     std::str::from_utf8(h.as_bytes()).unwrap()
 }
 impl Memory {
+    fn is_directory(&self, path: &str) -> bool {
+        self.nodes
+            .get(path)
+            .is_some_and(|(m, _)| m & 0o170000 == 0o040000)
+    }
+
     pub(crate) fn demo() -> Self {
         let mut m = Self::default();
         m.nodes.insert("/docs".into(), (0o40755, vec![]));
@@ -54,6 +60,9 @@ impl russh_sftp::server::Handler for Memory {
         })
     }
     async fn opendir(&mut self, id: u32, path: SftpString) -> Reply<Handle> {
+        if path != "/" && !self.is_directory(&path) {
+            return Err(Failure);
+        }
         self.read_dir = false;
         Ok(Handle {
             id,
@@ -142,14 +151,23 @@ impl russh_sftp::server::Handler for Memory {
         self.nodes.insert(q.to_string(), node);
         Ok(ok(id))
     }
+    async fn symlink(&mut self, id: u32, link: SftpString, target: SftpString) -> Reply<Status> {
+        self.nodes
+            .insert(link.to_string(), (0o120777, target.into_bytes()));
+        Ok(ok(id))
+    }
     async fn remove(&mut self, id: u32, p: SftpString) -> Reply<Status> {
+        if self.is_directory(&p) {
+            return Err(Failure);
+        }
         self.nodes.remove(&p.to_string()).ok_or(NoSuchFile)?;
         Ok(ok(id))
     }
     async fn rmdir(&mut self, id: u32, p: SftpString) -> Reply<Status> {
-        if self.nodes.keys().any(|k| parent(k) == p) {
+        if self.nodes.keys().any(|k| parent(k) == p) || !self.is_directory(&p) {
             return Err(Failure);
         }
-        self.remove(id, p).await
+        self.nodes.remove(&p.to_string());
+        Ok(ok(id))
     }
 }

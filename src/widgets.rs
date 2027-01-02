@@ -282,20 +282,23 @@ impl Icon {
 }
 
 /// Truncate single-line names at a glyph boundary and leave adjacent controls clear.
-pub fn text_cell(ui: &Ui, rect: Rect, text: impl Into<String>, size: f32, color: Color) {
+/// Returns the occupied part of the column for pointer hit testing.
+pub fn text_cell(ui: &Ui, rect: Rect, text: impl Into<String>, size: f32, color: Color) -> Rect {
     if !ui.is_rect_visible(rect) || !rect.is_positive() {
-        return;
+        return Rect::NOTHING;
     }
     let p = ui.painter_at(rect);
     let mut job =
         egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(size), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let galley = p.layout_job(job);
+    let width = galley.size().x.min(rect.width());
     p.galley(
         rect.left_center() - vec2(0., galley.size().y / 2.),
         galley,
         color,
     );
+    Rect::from_min_size(rect.min, vec2(width, rect.height()))
 }
 
 pub fn divider(ui: &mut Ui) {

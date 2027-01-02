@@ -2,11 +2,13 @@
 mod cwd;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod remove;
 mod transfer;
 mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
+use remove::{Removal, RemoveMode, Target};
 use russh_sftp::{
     client::{SftpSession as Sftp, error::Error},
     protocol::{FileAttributes as Attr, OpenFlags as Flags, StatusCode},
@@ -20,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
-pub use ui::{Panel, browser, empty_queue};
+pub use ui::{Panel, browser, empty_queue, list_id};
 
 #[derive(Clone)]
 struct Entry {
@@ -66,11 +68,11 @@ enum Change {
     Create(String, bool),
     Rename(String, String),
     Mode(String, u32),
-    Remove(Vec<String>),
 }
 enum Cmd {
     List(String),
     Change(Change),
+    Remove(Removal),
     Job(Task),
     Reset,
 }
@@ -103,6 +105,8 @@ impl Task {
 enum Update {
     Listing(Result<(String, Vec<Entry>)>),
     Changed(Result<()>),
+    Removing(String),
+    Removed(Result<remove::Report>),
     Progress(u64, String, f32),
     Question(u64, String, oneshot::Sender<bool>),
     Synced(u64, PathBuf),
@@ -211,19 +215,6 @@ async fn change(s: &Sftp, op: Change) -> Result<()> {
             )
             .await?;
         }
-        Change::Remove(items) => {
-            for p in items {
-                if s.symlink_metadata(p.as_str()).await?.is_dir() {
-                    s.remove_dir(p.as_str())
-                        .await
-                        .with_context(|| format!("删除目录失败，请确认目录为空：{p}"))?;
-                } else {
-                    s.remove_file(p.as_str())
-                        .await
-                        .with_context(|| format!("删除失败：{p}"))?;
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -251,6 +242,7 @@ impl Pipe {
                         self.sink.send(match cmd {
                             Cmd::Job(t) => Update::Finished(t.id, Err(e)),
                             Cmd::Change(_) => Update::Changed(Err(e)),
+                            Cmd::Remove(_) => Update::Removed(Err(e)),
                             _ => Update::Listing(Err(e)),
                         });
                         continue;
@@ -267,6 +259,10 @@ impl Pipe {
                     self.sink.send(Update::Listing(result));
                 }
                 Cmd::Change(op) => self.sink.send(Update::Changed(change(s, op).await)),
+                Cmd::Remove(request) => {
+                    let report = request.run(s, &self.sink).await;
+                    self.sink.send(Update::Removed(Ok(report)));
+                }
                 Cmd::Job(task) => {
                     let sink = self.sink.clone();
                     let s = s.clone();

@@ -5,14 +5,14 @@ RustSSH 是面向 Windows 10 / 11 x64 的 SSH 和 SFTP 桌面客户端。在同�
 ## 下载与运行
 
 - **正式发布**可以在 [GitHub Releases](https://github.com/myIsLaoMoi/RustSSH/releases) 下载 Windows x64 ZIP 和 `SHA256SUMS.txt`。
-- **v0.12.1 分支构建**可以在 [GitHub Actions](https://github.com/myIsLaoMoi/RustSSH/actions?query=branch%3Afix%2Feditor-window-and-image-preview) 打开成功的 Windows release 运行记录，从 **Artifacts** 下载 `windows-release`，其中包含 Windows x64 ZIP 和校验文件。
+- **构建记录**可以在 [GitHub Actions](https://github.com/myIsLaoMoi/RustSSH/actions/workflows/windows-release.yml) 查看。成功的 Windows release 运行记录会在 **Artifacts** 提供 `windows-release`，其中包含 Windows x64 ZIP 和校验文件。
 
 解压 Windows x64 ZIP 到当前用户可写的目录，运行 `RustSSH.exe`。首次启动会在程序旁创建 `data/`。界面需要支持 OpenGL 的显卡驱动，中文显示使用系统字体。
 
-如需校验下载，以 v0.12.1 为例，运行以下命令并将结果与同批次 `SHA256SUMS.txt` 中的哈希比对。
+如需校验下载，以 v0.12.2 为例，运行以下命令并将结果与同批次 `SHA256SUMS.txt` 中的哈希比对。
 
 ```powershell
-Get-FileHash -LiteralPath .\RustSSH-v0.12.1-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash -LiteralPath .\RustSSH-v0.12.2-windows-x86_64.zip -Algorithm SHA256
 ```
 
 ## 首次连接
@@ -47,6 +47,8 @@ Get-FileHash -LiteralPath .\RustSSH-v0.12.1-windows-x86_64.zip -Algorithm SHA256
 
 「远程文件」支持用目录树和路径栏导航，以及新建、重命名、删除和修改权限。文件详情操作位于「···」和右键菜单。远端需要启用 SFTP 子系统。
 
+- **框选与多选**。在列表空白处按住鼠标左键拖动即可框选，文件名右侧和列间的空白也可作为起点。拖至上、下边缘会自动滚动。按住 `Ctrl` 框选可追加选择，`Esc` 取消本次框选。单击空白处清空选择。支持 `Ctrl` 单击切换单项和 `Shift` 单击连续选择。文件列表获得焦点后，`Ctrl+A` 全选当前列表中所有未被过滤的项目。
+- **删除**。按 `Delete` 或选择「删除」，确认后永久删除所选文件、链接和空目录，跳过非空目录。选中目录时，右键菜单和「···」还会提供「递归删除（包含目录内容）」。确认后会删除目录及其全部内容，包括隐藏文件和子目录。遇到软链接只删除链接本身。批量删除时，单项失败会继续处理其余选中项。可在文件面板点击「取消删除」停止后续操作，已删除的内容无法恢复。
 - **上传与下载**。可以从资源管理器拖入文件上传，也可以多选文件下载。全局最多两个并发传输。「传输任务」显示进度、速率和状态，可取消、重试或设置单任务限速。目前支持普通文件传输。
 - **断点续传**。重选相同源和目标即可尝试恢复传输。程序会先校验 `.rustssh-*.part` 中已传输的内容，校验通过后继续。同名目标需确认覆盖。
 - **远程编辑**。从文件菜单选择「编辑」，可在独立窗口打开不超过 8 MiB 的 UTF-8 文本。保存后等待任务显示「已回传」。检测到远端内容变化时会停止自动回传，可从任务复制本地副本路径，核对后手动合并。

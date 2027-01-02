@@ -3,20 +3,210 @@ use crate::{
     palette::{self, AMBER, BORDER, MUTED, SURFACE},
     widgets::{self, Icon, tool},
 };
+use std::ops::Range;
 
-fn menu_action(ui: &mut Ui, title: &'static str, action: Act) -> Button<'static> {
-    if action == Act::Remove {
-        ui.separator();
-        Button::new(RichText::new(title).color(RED))
-    } else {
-        Button::new(title)
-    }
+#[cfg(test)]
+mod tests;
+
+const ROW_HEIGHT: f32 = 25.;
+
+pub fn list_id(tab: u64) -> egui::Id {
+    egui::Id::unique(("remote-list", tab))
+}
+
+// Keep the original selection intact until release. Only visible rows need painting.
+pub(super) struct Marquee {
+    start: egui::Vec2,
+    append: bool,
+    range: Option<Range<usize>>,
 }
 
 impl Panel {
-    fn table(&mut self, ui: &mut Ui, act: &mut Option<Act>) {
-        let rows = &self.rows;
-        if rows.is_empty() {
+    /// Consume file shortcuts before the terminal can forward them to the shell.
+    pub fn file_keys(&mut self, ctx: &egui::Context, tab: u64) {
+        if !self.visible || self.pending() || !ctx.input(|i| i.focused) {
+            return;
+        }
+        if self.marquee.is_some() && ctx.input_mut(|i| i.consume_key(i.modifiers, Key::Escape)) {
+            self.marquee = None;
+            ctx.memory_mut(|m| m.request_focus(list_id(tab)));
+            return;
+        }
+        if !ctx.memory(|m| m.has_focus(list_id(tab))) {
+            return;
+        }
+        let mut all = false;
+        let mut delete = false;
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                match key {
+                    Key::A if modifiers.matches_exact(egui::Modifiers::CTRL) => all |= !repeat,
+                    Key::Delete if modifiers.is_none() => delete |= !repeat,
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if self.busy || self.marquee.is_some() {
+            return;
+        }
+        if all {
+            self.removal_summary.clear();
+            self.selected = self
+                .rows
+                .iter()
+                .map(|&i| self.entries[i].name.clone())
+                .collect();
+            self.anchor = self.rows.len().checked_sub(1);
+        }
+        if delete && !self.selected.is_empty() {
+            self.action(ctx, Act::Remove(RemoveMode::Plain));
+        }
+    }
+
+    fn selection_count(&self) -> usize {
+        if let Some(Marquee {
+            range: Some(range),
+            append,
+            ..
+        }) = &self.marquee
+        {
+            if *append {
+                return self.selected.len()
+                    + self.rows[range.clone()]
+                        .iter()
+                        .filter(|&&i| !self.selected.contains(&self.entries[i].name))
+                        .count();
+            }
+            return range.len();
+        }
+        self.selected.len()
+    }
+
+    fn drag_selection(&mut self, ui: &Ui, bounds: Rect, top: egui::Pos2, blank: bool) {
+        let (pointer, pressed, released, down, ctrl, active) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.primary_down(),
+                i.modifiers.ctrl,
+                i.focused,
+            )
+        });
+        if !ui.is_enabled()
+            || !bounds.is_positive()
+            || !active
+            || self.pending()
+            || egui::Popup::is_any_open(ui.ctx())
+        {
+            self.marquee = None;
+            return;
+        }
+        let Some(pointer) = pointer.filter(|_| down || released) else {
+            self.marquee = None;
+            return;
+        };
+        if pressed && blank && bounds.contains(pointer) {
+            self.marquee = Some(Marquee {
+                start: pointer - top,
+                append: ctrl,
+                range: None,
+            });
+        }
+        let Some(drag) = &mut self.marquee else {
+            return;
+        };
+        let origin = top + drag.start;
+        let end = bounds.clamp(pointer);
+        if drag.range.is_some() || origin.distance(pointer) >= 4. {
+            let y = (end.y - top.y).max(0.);
+            let first = (drag.start.y.min(y) / ROW_HEIGHT).floor() as usize;
+            let last = (drag.start.y.max(y) / ROW_HEIGHT).floor() as usize;
+            let range = first.min(self.rows.len())..(last + 1).min(self.rows.len());
+            if drag.range.as_ref() != Some(&range) {
+                drag.range = Some(range);
+                ui.ctx().request_repaint();
+            }
+            if !released {
+                let rect = Rect::from_two_pos(origin, end);
+                ui.painter_at(bounds).rect(
+                    rect,
+                    0.,
+                    palette::ACCENT.gamma_multiply(0.14),
+                    (1., palette::ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+                // Scroll by elapsed time, keeping the origin fixed in content coordinates.
+                let edge = 22_f32.min(bounds.height() * 0.25);
+                let speed = (pointer.y - bounds.bottom() + edge).max(0.)
+                    - (bounds.top() + edge - pointer.y).max(0.);
+                let delta = speed.clamp(-edge, edge) * 26. * ui.input(|i| i.stable_dt.min(0.05));
+                let bottom = top.y + self.rows.len() as f32 * ROW_HEIGHT;
+                if (delta > 0. && bottom > bounds.bottom()) || (delta < 0. && top.y < bounds.top())
+                {
+                    ui.scroll_with_delta(vec2(0., -delta));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if released {
+            if !drag.append {
+                self.selected.clear();
+                self.anchor = None;
+            }
+            if let Some(range) = drag.range.take().filter(|r| !r.is_empty()) {
+                self.anchor = Some(if end.y < origin.y {
+                    range.start
+                } else {
+                    range.end - 1
+                });
+                self.selected.extend(
+                    self.rows[range]
+                        .iter()
+                        .map(|&i| self.entries[i].name.clone()),
+                );
+            }
+            self.marquee = None;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn remove_menu(&self, ui: &mut Ui, act: &mut Option<Act>) {
+        ui.separator();
+        let has_dir = self.rows[..self.directories]
+            .iter()
+            .any(|&i| self.selected.contains(&self.entries[i].name));
+        for (title, mode) in [
+            ("删除", RemoveMode::Plain),
+            ("递归删除（包含目录内容）", RemoveMode::Recursive),
+        ] {
+            if mode == RemoveMode::Recursive && !has_dir {
+                continue;
+            }
+            let mut button = Button::new(RichText::new(title).color(RED));
+            if mode == RemoveMode::Plain {
+                button = button.shortcut_text("Delete");
+            }
+            if ui.add_enabled(!self.selected.is_empty(), button).clicked() {
+                *act = Some(Act::Remove(mode));
+                ui.close();
+            }
+        }
+    }
+
+    fn table(&mut self, ui: &mut Ui, id: u64, act: &mut Option<Act>) {
+        if self.rows.is_empty() {
             empty(
                 ui,
                 Icon::Folder,
@@ -32,16 +222,43 @@ impl Panel {
             );
             return;
         }
+        let list = ui.interact(
+            ui.available_rect_before_wrap(),
+            list_id(id),
+            Sense::click_and_drag(),
+        );
+        let mut blank = list.is_pointer_button_down_on() || list.clicked();
+        let mut hit = blank;
         ScrollArea::vertical()
             .id_salt(("list", &self.dir))
+            .animated(false)
             .auto_shrink([false, false])
             .min_scrolled_height(20.)
-            .show_rows(ui, 25., rows.len(), |ui, range| {
+            .show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, range| {
+                let top = ui.max_rect().left_top() - vec2(0., range.start as f32 * ROW_HEIGHT);
+                let rows = &self.rows;
                 for i in range {
                     let e = &self.entries[rows[i]];
-                    let selected = self.selected.contains(&e.name);
-                    let r = columns(ui, Some(e), selected).on_hover_text(&e.name);
-                    if r.clicked() || r.double_clicked() || (r.secondary_clicked() && !selected) {
+                    let mut selected = self.selected.contains(&e.name);
+                    if let Some(Marquee {
+                        range: Some(range),
+                        append,
+                        ..
+                    }) = &self.marquee
+                    {
+                        selected = range.contains(&i) || (*append && selected);
+                    }
+                    let (mut r, on_item) = columns(ui, Some(e), selected);
+                    if r.is_pointer_button_down_on() || r.clicked() || r.secondary_clicked() {
+                        hit = true;
+                        blank = !on_item;
+                    }
+                    if on_item && self.marquee.is_none() {
+                        r = r.on_hover_text(&e.name);
+                    }
+                    let primary =
+                        on_item && self.marquee.is_none() && (r.clicked() || r.double_clicked());
+                    if primary || (r.secondary_clicked() && !selected) {
                         let modifiers = ui.input(|input| input.modifiers);
                         if modifiers.shift
                             && let Some(a) = self.anchor.filter(|a| *a < rows.len())
@@ -60,7 +277,7 @@ impl Panel {
                             self.anchor = Some(i);
                         }
                     }
-                    if r.double_clicked() {
+                    if primary && r.double_clicked() {
                         self.selected.clear();
                         self.selected.insert(e.name.clone());
                         *act = Some(if e.attr.is_dir() || e.attr.is_symlink() {
@@ -89,22 +306,39 @@ impl Panel {
                             ("复制完整路径", Act::Copy, true),
                             ("重命名", Act::Rename, one),
                             ("修改权限", Act::Mode, one && !e.attr.is_symlink()),
-                            ("删除", Act::Remove, true),
                         ] {
-                            let button = menu_action(ui, title, a);
-                            if ui.add_enabled(enabled, button).clicked() {
+                            if ui.add_enabled(enabled, Button::new(title)).clicked() {
                                 *act = Some(a);
                                 ui.close();
                             }
                         }
+                        self.remove_menu(ui, act);
                     });
                 }
+                self.drag_selection(ui, list.interact_rect, top, blank);
             });
+        if hit && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click()) {
+            list.request_focus();
+            self.removal_summary.clear();
+        }
     }
 
     pub fn status(&mut self, ui: &mut Ui, queue: bool) {
         ui.spacing_mut().item_spacing.x = 6.;
-        let label = if !self.issue.is_empty() {
+        let label = if let Some(stop) = &self.stop_removal {
+            if stop.load(Ordering::Relaxed) {
+                RichText::new("正在取消删除…").color(QUIET)
+            } else {
+                if ui
+                    .small_button("取消删除")
+                    .on_hover_text("停止后续操作，已删除内容无法恢复")
+                    .clicked()
+                {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                RichText::new(&self.message).color(QUIET)
+            }
+        } else if !self.issue.is_empty() {
             if ui.small_button("×").on_hover_text("清除提示").clicked() {
                 self.issue.clear();
             }
@@ -113,21 +347,27 @@ impl Panel {
             RichText::new(format!("共 {} 项任务", self.tasks.len())).color(QUIET)
         } else if !self.message.is_empty() {
             RichText::new(&self.message).color(QUIET)
+        } else if !self.removal_summary.is_empty() {
+            RichText::new(&self.removal_summary).color(palette::SUCCESS)
         } else if self.dir.is_empty() {
             RichText::new("SFTP").color(QUIET)
         } else {
             RichText::new(format!(
                 "SFTP   ·   {} 项   ·   已选 {}",
                 self.rows.len(),
-                self.selected.len()
+                self.selection_count()
             ))
             .color(QUIET)
         };
         let resp = ui.add(egui::Label::new(label.size(12.)).truncate());
-        if !self.issue.is_empty() {
+        if self.stop_removal.is_some() {
+            resp.on_hover_text(&self.message);
+        } else if !self.issue.is_empty() {
             resp.on_hover_text(&self.issue);
         } else if !queue {
-            resp.on_hover_text("Ctrl / Shift 多选，支持拖入本地文件");
+            resp.on_hover_text(
+                "拖动空白处框选 · Ctrl / Shift 多选 · Ctrl+A 全选 · Delete 删除 · 支持拖入本地文件",
+            );
         }
     }
 }
@@ -172,9 +412,9 @@ pub fn browser(ui: &mut Ui, id: u64, mut panel: Option<&mut Panel>) {
     widgets::rule(&mut body);
     if let Some(p) = panel {
         if p.rows.is_empty() {
-            p.table(&mut body, &mut act);
+            p.table(&mut body, id, &mut act);
         } else {
-            body.add_enabled_ui(!busy && ready, |ui| p.table(ui, &mut act));
+            body.add_enabled_ui(!busy && ready, |ui| p.table(ui, id, &mut act));
         }
         if let Some(a) = act {
             p.action(ui.ctx(), a);
@@ -279,14 +519,13 @@ fn toolbar(ui: &mut Ui, id: u64, mut panel: Option<&mut Panel>, act: &mut Option
                     ("编辑", Act::Edit, n == 1),
                     ("预览图片", Act::Preview, n == 1 && image),
                     ("复制完整路径", Act::Copy, n > 0),
-                    ("删除", Act::Remove, n > 0),
                 ] {
-                    let button = menu_action(ui, label, a);
-                    if ui.add_enabled(ready && ok, button).clicked() {
+                    if ui.add_enabled(ready && ok, Button::new(label)).clicked() {
                         *act = Some(a);
                         ui.close();
                     }
                 }
+                p.remove_menu(ui, act);
             });
         }
         widgets::divider(ui);
@@ -453,11 +692,11 @@ fn directory_tree(ui: &mut Ui, mut panel: Option<&mut Panel>, ready: bool) -> Op
     target
 }
 
-fn columns(ui: &mut Ui, row: Option<&Entry>, selected: bool) -> egui::Response {
+fn columns(ui: &mut Ui, row: Option<&Entry>, selected: bool) -> (egui::Response, bool) {
     let (r, resp) = ui.allocate_exact_size(
-        vec2(ui.available_width(), 25.),
+        vec2(ui.available_width(), ROW_HEIGHT),
         if row.is_some() {
-            Sense::click()
+            Sense::click_and_drag()
         } else {
             Sense::hover()
         },
@@ -501,6 +740,10 @@ fn columns(ui: &mut Ui, row: Option<&Entry>, selected: bool) -> egui::Response {
         }
     };
     let w = r.width();
+    let pointer = ui
+        .input(|i| i.pointer.interact_pos())
+        .filter(|p| r.contains(*p));
+    let mut on_item = pointer.is_some_and(|p| (8.0..32.).contains(&(p.x - r.left())));
     let name_color = if selected { BLUE } else { INK };
     for (x, end, text, color) in [
         (if header { 12. } else { 32. }, w - 372., name, name_color),
@@ -513,15 +756,16 @@ fn columns(ui: &mut Ui, row: Option<&Entry>, selected: bool) -> egui::Response {
             p.vline(r.left() + x - 8., r.y_range().shrink(6.), (1., BORDER));
         }
         let clip = Rect::from_min_max(r.left_top() + vec2(x, 0.), r.left_bottom() + vec2(end, 0.));
-        widgets::text_cell(
+        let occupied = widgets::text_cell(
             ui,
             clip,
             text,
             if header { 12. } else { 13. },
             if header { QUIET } else { color },
         );
+        on_item |= pointer.is_some_and(|p| occupied.contains(p));
     }
-    resp
+    (resp, on_item)
 }
 
 fn empty(ui: &mut Ui, icon: Icon, label: &str) {

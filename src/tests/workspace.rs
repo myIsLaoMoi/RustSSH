@@ -206,6 +206,108 @@ fn saved_shortcut_and_directory_tree_open_the_selected_target() {
 }
 
 #[test]
+fn file_shortcuts_follow_focus_and_plain_delete_preserves_nonempty_folders() {
+    let dir = storage::tests::Temp::new();
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = recovery_app(&dir, &ctx, Arc::default());
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].session.as_ref().unwrap().files.listed()
+    });
+    layout(&mut app, &ctx);
+    let row = label(&layout(&mut app, &ctx), "hello.txt").center();
+    click(&mut app, &ctx, row);
+    assert!(ctx.memory(|m| m.has_focus(files::list_id(app.active))));
+    let terminal = app.splits.visible[0].1.center();
+    click(&mut app, &ctx, terminal);
+    let mut released = press(Key::Delete, egui::Modifiers::NONE);
+    if let Event::Key { pressed, .. } = &mut released {
+        *pressed = false;
+    }
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![press(Key::Delete, egui::Modifiers::NONE), released],
+    );
+    assert!(!app.blocked());
+    click(&mut app, &ctx, row);
+    ui_frame(&mut app, &ctx, vec![press(Key::A, egui::Modifiers::CTRL)]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![press(Key::Delete, egui::Modifiers::NONE)],
+    );
+    let prompt = layout(&mut app, &ctx);
+    label(&prompt, "删除 3 项？");
+    label(&prompt, "/docs");
+    label(&prompt, "/hello.txt");
+    assert!(!prompt.iter().any(|(text, _)| text == "/.config"));
+    click(&mut app, &ctx, label(&prompt, "确认删除").center());
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].pending() && !a.tabs[0].session.as_ref().unwrap().files.listed()
+    });
+    layout(&mut app, &ctx);
+    let result = layout(&mut app, &ctx);
+    label(&result, "删除成功 2 项 · 跳过 1 · 失败 0");
+    label(&result, "docs");
+    assert!(!result.iter().any(|(text, _)| text == "hello.txt"));
+}
+
+#[test]
+fn recursive_delete_needs_a_directory_and_explicit_confirmation() {
+    let dir = storage::tests::Temp::new();
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = recovery_app(&dir, &ctx, Arc::default());
+    wait_for(&mut app, &ctx, |a| {
+        a.tabs[0].session.as_ref().unwrap().files.listed()
+    });
+    let menu = |app: &mut App, name| {
+        let pos = label(&layout(app, &ctx), name).center();
+        for pressed in [true, false] {
+            ui_frame(
+                app,
+                &ctx,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        layout(app, &ctx)
+    };
+    layout(&mut app, &ctx);
+    let file_menu = menu(&mut app, "hello.txt");
+    label(&file_menu, "删除");
+    let recursive = "递归删除（包含目录内容）";
+    assert!(!file_menu.iter().any(|(s, _)| s == recursive));
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![press(Key::Escape, egui::Modifiers::NONE)],
+    );
+    let directory_menu = menu(&mut app, "docs");
+    click(&mut app, &ctx, label(&directory_menu, recursive).center());
+    let prompt = layout(&mut app, &ctx);
+    label(&prompt, "确认递归删除？");
+    label(&prompt, "/docs");
+    assert!(app.tabs[0].session.as_ref().unwrap().files.listed());
+    click(&mut app, &ctx, label(&prompt, "确认递归删除").center());
+    wait_for(&mut app, &ctx, |a| {
+        !a.tabs[0].session.as_ref().unwrap().files.listed()
+    });
+    let result = layout(&mut app, &ctx);
+    label(&result, "删除成功 1 项 · 跳过 0 · 失败 0");
+    label(&result, "hello.txt");
+    assert!(!result.iter().any(|(text, _)| text == "docs"));
+}
+
+#[test]
 fn compact_bottom_tabs_keep_identical_terminal_dimensions() {
     let dir = storage::tests::Temp::new();
     let mut app = App::new(dir.open()).unwrap();

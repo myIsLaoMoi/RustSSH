@@ -24,6 +24,19 @@ fn events() -> (Sink, mpsc::UnboundedReceiver<Update>) {
         rx,
     )
 }
+fn removal(mode: RemoveMode, items: &[(&str, bool)]) -> Removal {
+    Removal {
+        items: items
+            .iter()
+            .map(|&(path, directory)| Target {
+                path: path.into(),
+                directory,
+            })
+            .collect(),
+        mode,
+        stop: Default::default(),
+    }
+}
 #[test]
 fn path_rules_and_destinations() {
     assert_eq!(child("/", "abc"), "/abc");
@@ -62,23 +75,107 @@ async fn directory_and_file_changes() -> Result<()> {
             .await
             .is_err()
     );
-    assert!(
-        change(&s, Change::Remove(vec!["/tmp".into()]))
-            .await
-            .is_err()
-    );
+    let report = removal(RemoveMode::Plain, &[("/tmp", true)])
+        .run(&s, &events().0)
+        .await;
+    assert_eq!((report.succeeded, report.skipped, report.failed), (0, 1, 0));
     change(&s, Change::Rename("/tmp/new".into(), "/tmp/重命名".into())).await?;
     change(&s, Change::Mode("/tmp/重命名".into(), 0o640)).await?;
     assert_eq!(
         list(&s, "/tmp").await?.1[0].attr.permissions,
         Some(0o100640)
     );
-    change(
-        &s,
-        Change::Remove(vec!["/tmp/重命名".into(), "/tmp".into()]),
-    )
-    .await?;
+    let report = removal(RemoveMode::Plain, &[("/tmp/重命名", false), ("/tmp", true)])
+        .run(&s, &events().0)
+        .await;
+    assert_eq!(report.succeeded, 2);
     assert!(lookup(&s, "/tmp").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_remove_continues_after_nonempty_directory_and_missing_file() -> Result<()> {
+    let s = server().await;
+    let report = removal(
+        RemoveMode::Plain,
+        &[("/docs", true), ("/missing", false), ("/hello.txt", false)],
+    )
+    .run(&s, &events().0)
+    .await;
+    assert_eq!((report.succeeded, report.skipped, report.failed), (1, 1, 1));
+    assert!(report.details[0].contains("/docs"));
+    assert!(report.details[1].contains("/missing"));
+    assert!(lookup(&s, "/docs/test.txt").await?.is_some());
+    assert!(lookup(&s, "/hello.txt").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recursive_remove_includes_hidden_children_and_unlinks_symlinks() -> Result<()> {
+    let s = server().await;
+    for (path, dir) in [
+        ("/docs/.cache", true),
+        ("/docs/.cache/子目录", true),
+        ("/docs/.cache/子目录/.env", false),
+        ("/other", true),
+        ("/other/keep", false),
+    ] {
+        change(&s, Change::Create(path.into(), dir)).await?;
+    }
+    s.symlink("/docs/.link", "/other").await?;
+    assert!(s.symlink_metadata("/docs/.link").await?.is_symlink());
+    let (sink, mut rx) = events();
+    let report = removal(
+        RemoveMode::Recursive,
+        &[("/docs", true), ("/中文示例.txt", false)],
+    )
+    .run(&s, &sink)
+    .await;
+    assert!(matches!(rx.try_recv(), Ok(Update::Removing(_))));
+    assert_eq!(
+        (report.succeeded, report.deleted),
+        (2, 7),
+        "{:?}",
+        report.details
+    );
+    assert!(lookup(&s, "/docs").await?.is_none());
+    assert!(lookup(&s, "/docs/.cache/子目录/.env").await?.is_none());
+    assert!(lookup(&s, "/other/keep").await?.is_some());
+    assert!(lookup(&s, "/.config").await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recursive_remove_rejects_unsafe_or_changed_targets_and_honors_stop() -> Result<()> {
+    let s = server().await;
+    let report = removal(
+        RemoveMode::Recursive,
+        &[
+            ("/", true),
+            ("/docs/..", true),
+            ("/./docs", true),
+            ("//docs", true),
+            ("docs", true),
+            ("/docs", false),
+            ("/hello.txt", true),
+        ],
+    )
+    .run(&s, &events().0)
+    .await;
+    assert_eq!((report.failed, report.deleted), (7, 0));
+    let request = removal(
+        RemoveMode::Recursive,
+        &[("/docs", true), ("/hello.txt", false)],
+    );
+    let stop = request.stop.clone();
+    let (sink, mut rx) = events();
+    let (report, ()) = tokio::join!(request.run(&s, &sink), async {
+        assert!(matches!(rx.recv().await, Some(Update::Removing(_))));
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!((report.unfinished, report.deleted), (2, 0));
+    assert!(lookup(&s, "/docs/test.txt").await?.is_some());
+    assert!(lookup(&s, "/hello.txt").await?.is_some());
     Ok(())
 }
 #[tokio::test]

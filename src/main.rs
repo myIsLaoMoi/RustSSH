@@ -723,11 +723,20 @@ impl App {
                     self.perform(&ctx, a);
                 } else if let Some(i) = self.index(self.active) {
                     let t = &mut self.tabs[i];
+                    if t.live
+                        && t.docks.tool == Tool::Files
+                        && let Some(s) = &mut t.session
+                    {
+                        s.files.file_keys(&ctx, t.id);
+                    }
                     let bytes = t.terminal.input(&ctx, t.live);
+                    let typed = !bytes.is_empty();
                     t.send(bytes);
                     if t.live {
                         ctx.memory_mut(|m| {
-                            if let Some(id) = m.focused() {
+                            if let Some(id) = m.focused()
+                                && (typed || id != files::list_id(t.id))
+                            {
                                 m.surrender_focus(id)
                             }
                         });
