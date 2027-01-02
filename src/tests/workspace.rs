@@ -119,6 +119,30 @@ fn idle_tabs_and_toolbar_collapse_and_restore_available_terminal_space() {
 }
 
 #[test]
+fn window_close_confirms_active_sessions_even_with_a_dialog_open() {
+    let dir = storage::tests::Temp::new();
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = recovery_app(&dir, &ctx, Default::default());
+    app.perform(&ctx, Action::Batch);
+    layout(&mut app, &ctx);
+    layout(&mut app, &ctx);
+    click(&mut app, &ctx, egui::pos2(1053., 22.));
+    assert!(matches!(app.closing, Some(Close::Exit)) && !app.exiting);
+    let confirm = layout(&mut app, &ctx);
+    label(&confirm, "退出 RustSSH？");
+    click(&mut app, &ctx, label(&confirm, "取消").center());
+    assert!(app.closing.is_none() && app.tabs[0].live && app.batch.open);
+    app.batch.open = false;
+    layout(&mut app, &ctx);
+    layout(&mut app, &ctx);
+    click(&mut app, &ctx, egui::pos2(1053., 22.));
+    let confirm = layout(&mut app, &ctx);
+    click(&mut app, &ctx, label(&confirm, "确认断开").center());
+    assert!(app.exiting);
+}
+
+#[test]
 fn panels_are_inert_during_host_key_confirmation() {
     let dir = storage::tests::Temp::new();
     let mut app = App::new(dir.open()).unwrap();

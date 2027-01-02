@@ -152,17 +152,11 @@ impl App {
                 }
             } else {
                 let painter = pane.painter_at(body);
-                let (surface, tint, detail) = if theme.light() {
-                    (palette::TINT, BLUE, QUIET)
-                } else {
-                    (theme.selection().0, theme.ansi(12), theme.ansi(8))
-                };
+                let detail = if theme.light() { QUIET } else { theme.ansi(8) };
                 if body.height() > 165. {
-                    mark(
+                    window::mark(
                         &painter,
                         Rect::from_center_size(body.center() - vec2(0., 46.), vec2(48., 48.)),
-                        surface,
-                        tint,
                     );
                 }
                 painter.text(

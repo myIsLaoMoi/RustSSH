@@ -16,6 +16,7 @@ mod terminal;
 mod tests;
 mod transfer;
 mod widgets;
+mod window;
 mod workspace;
 use workspace::{Docks, Tool};
 
@@ -584,7 +585,7 @@ impl App {
             || self.current().is_some_and(Tab::pending)
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if self.batch.open {
+        if self.batch.open && self.closing.is_none() {
             if let Some((profiles, command)) = self.batch.show(ctx, &self.store) {
                 self.start_batch(ctx, profiles, command);
             }
@@ -781,6 +782,12 @@ impl eframe::App for App {
 struct StartupError(String);
 impl StartupError {
     fn show(&self, ui: &mut Ui) {
+        if window::title_bar(ui, |ui| {
+            window::brand(ui);
+            window::drag(ui, ui.available_rect_before_wrap());
+        }) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(LIGHT))
             .show(ui, |ui| {
@@ -793,7 +800,7 @@ impl StartupError {
                             ui.horizontal(|ui| {
                                 let (r, _) =
                                     ui.allocate_exact_size(vec2(24., 24.), egui::Sense::hover());
-                                mark(ui.painter(), r, palette::PRIMARY, Color::WHITE);
+                                window::mark(ui.painter(), r);
                                 ui.label(
                                     RichText::new("无法打开本地数据")
                                         .size(20.)
@@ -828,19 +835,6 @@ impl eframe::App for StartupError {
     }
 }
 
-fn mark(p: &egui::Painter, r: Rect, bg: Color, fg: Color) {
-    let w = r.width();
-    let point = |x: f32, y: f32| r.min + vec2(w * x, w * y);
-    p.rect_filled(r, w / 5., bg);
-    for line in [
-        [point(0.24, 0.3), point(0.44, 0.5)],
-        [point(0.44, 0.5), point(0.24, 0.7)],
-        [point(0.51, 0.7), point(0.78, 0.7)],
-    ] {
-        p.line_segment(line, (w * 0.075, fg));
-    }
-}
-
 fn configure(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Light);
     let mut fonts = egui::FontDefinitions::default();
@@ -857,12 +851,7 @@ fn configure(ctx: &egui::Context) {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RustSSH")
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustssh.png"))
-                    .expect("valid bundled RustSSH icon"),
-            )
+        viewport: window::viewport("RustSSH")
             .with_drag_and_drop(true)
             .with_inner_size([1080., 700.])
             .with_min_inner_size([680., 460.]),

@@ -1,5 +1,5 @@
 use crate::palette::{
-    ACCENT, BORDER, HOVER, MUTED, NIGHT_HOVER, NIGHT_LINE, NIGHT_QUIET, NIGHT_TEXT, SKY, SURFACE,
+    ACCENT, BORDER, HOVER, MUTED, NIGHT_HOVER, NIGHT_LINE, NIGHT_QUIET, NIGHT_TEXT, SKY,
 };
 use crate::widgets::{self, Icon, divider, tool};
 use crate::*;
@@ -95,74 +95,67 @@ impl App {
     fn toolbar(&self, ui: &mut Ui) -> Option<Action> {
         let docks = self.docks();
         let mut action = None;
-        egui::Panel::top("toolbar")
-            .frame(
-                Frame::NONE
-                    .fill(SURFACE)
-                    .inner_margin(Margin::symmetric(10, 6)),
-            )
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                ui.horizontal(|ui| {
-                    let width = ui.available_width();
-                    let compact = width < 805.;
-                    let (logo, _) = ui.allocate_exact_size(vec2(26., 26.), Sense::hover());
-                    mark(ui.painter(), logo, palette::PRIMARY, Color::WHITE);
-                    ui.label(RichText::new("RustSSH").size(18.).strong().color(INK));
-                    ui.add_space(4.);
-                    divider(ui);
-                    for (icon, label, tip, cmd) in [
-                        (
-                            Icon::Server,
-                            "连接管理器",
-                            "连接管理器  Ctrl+T",
-                            Action::Manager,
-                        ),
-                        (Icon::Plus, "新建连接", "新建 SSH 连接  Ctrl+N", Action::New),
-                        (Icon::Batch, "批量命令", "批量执行命令", Action::Batch),
-                    ] {
-                        if tool(ui, icon, label, false, tip).clicked() {
-                            action = Some(cmd);
-                        }
+        let close = window::title_bar(ui, |ui| {
+            let width = ui.available_width();
+            let compact = width < 830.;
+            window::brand(ui);
+            ui.add_space(4.);
+            divider(ui);
+            for (icon, label, tip, cmd) in [
+                (
+                    Icon::Server,
+                    "连接管理器",
+                    "连接管理器  Ctrl+T",
+                    Action::Manager,
+                ),
+                (Icon::Plus, "新建连接", "新建 SSH 连接  Ctrl+N", Action::New),
+                (Icon::Batch, "批量命令", "批量执行命令", Action::Batch),
+            ] {
+                let hide = width < 620. && !matches!(icon, Icon::Server);
+                if tool(ui, icon, if hide { "" } else { label }, false, tip).clicked() {
+                    action = Some(cmd);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if tool(
+                    ui,
+                    Icon::Settings,
+                    if compact { "" } else { "设置" },
+                    false,
+                    "终端设置",
+                )
+                .clicked()
+                {
+                    action = Some(Action::Settings);
+                }
+                divider(ui);
+                for (icon, label, selected, cmd) in [
+                    (
+                        Icon::Terminal,
+                        "常用命令",
+                        docks.tool == Tool::Commands,
+                        Action::Commands,
+                    ),
+                    (
+                        Icon::Folder,
+                        "远程文件",
+                        docks.tool == Tool::Files,
+                        Action::Files,
+                    ),
+                    (Icon::Monitor, "系统监控", docks.monitor, Action::Monitor),
+                ] {
+                    if tool(ui, icon, if compact { "" } else { label }, selected, label).clicked() {
+                        action = Some(cmd);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(
-                            ui,
-                            Icon::Settings,
-                            if compact { "" } else { "设置" },
-                            false,
-                            "终端设置",
-                        )
-                        .clicked()
-                        {
-                            action = Some(Action::Settings);
-                        }
-                        divider(ui);
-                        for (icon, label, selected, cmd) in [
-                            (
-                                Icon::Terminal,
-                                "常用命令",
-                                docks.tool == Tool::Commands,
-                                Action::Commands,
-                            ),
-                            (
-                                Icon::Folder,
-                                "远程文件",
-                                docks.tool == Tool::Files,
-                                Action::Files,
-                            ),
-                            (Icon::Monitor, "系统监控", docks.monitor, Action::Monitor),
-                        ] {
-                            if tool(ui, icon, if compact { "" } else { label }, selected, label)
-                                .clicked()
-                            {
-                                action = Some(cmd);
-                            }
-                        }
-                    });
-                });
+                }
+                window::drag(ui, ui.available_rect_before_wrap());
             });
-        action
+        });
+        if close {
+            Some(Action::Close(Close::Exit))
+        } else {
+            action
+        }
     }
 
     fn status(&self, ui: &mut Ui) {

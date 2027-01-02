@@ -1,6 +1,6 @@
 [package]
 name = "rustssh"
-version = "0.12.2"
+version = "0.12.3"
 edition = "2024"
 description = "A lightweight SSH terminal for Windows, written in Rust"
 license = "Apache-2.0"
@@ -37,6 +37,9 @@ russh = { version = "0.67.1", default-features = false, features = [
     "kex-mlkem",
 ] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "fs", "io-util", "net", "sync", "time", "macros"] }
+
+[build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 rand = "0.10"

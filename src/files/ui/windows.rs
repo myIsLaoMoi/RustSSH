@@ -1,46 +1,45 @@
 //! Content of the independent file windows. Both share the same document header.
 use super::*;
-use crate::widgets::{self, Icon};
+use crate::{widgets, window};
 
-fn header(ui: &mut Ui, remote: &str, detail: &str) {
-    egui::Panel::top("document-header")
-        .frame(
-            Frame::NONE
-                .fill(palette::SURFACE)
-                .inner_margin(Margin::symmetric(12, 5)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(16., 24.), Sense::hover());
-                Icon::Document.paint(ui.painter(), r.center(), 17., BLUE);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !detail.is_empty() {
-                        ui.colored_label(BLUE, detail);
-                        widgets::divider(ui);
-                    }
-                    let name = remote.rsplit('/').next().unwrap_or(remote);
-                    let path = if ui.available_width() > 280. {
-                        remote
-                    } else {
-                        name
-                    };
-                    let (bounds, response) = ui.allocate_exact_size(
-                        vec2(ui.available_width().max(0.), 24.),
-                        Sense::hover(),
-                    );
-                    widgets::text_cell(ui, bounds, path, 13., INK);
-                    response.on_hover_text(remote);
-                });
-            });
+fn header(ui: &mut Ui, remote: &str, detail: &str) -> bool {
+    let close = window::title_bar(ui, |ui| {
+        window::drag(ui, ui.max_rect());
+        let (r, _) = ui.allocate_exact_size(vec2(26., 26.), Sense::hover());
+        window::mark(ui.painter(), r);
+        ui.add_space(4.);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !detail.is_empty() && ui.available_width() >= 260. {
+                ui.colored_label(BLUE, detail);
+                widgets::divider(ui);
+            }
+            let name = remote.rsplit('/').next().unwrap_or(remote);
+            let path = if ui.available_width() > 280. {
+                remote
+            } else {
+                name
+            };
+            let (bounds, response) =
+                ui.allocate_exact_size(vec2(ui.available_width().max(0.), 24.), Sense::hover());
+            widgets::text_cell(ui, bounds, path, 13., INK);
+            response.on_hover_text(remote);
         });
+    });
+    if close {
+        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+    }
+    close
 }
 
 pub(super) fn editor(ui: &mut Ui, state: &mut EditorState) {
-    header(
+    if header(
         ui,
         &state.remote,
         &format!("{}    ·    UTF-8", state.language),
-    );
+    ) {
+        state.closed = true;
+        return;
+    }
     egui::Panel::bottom("editor-status")
         .frame(
             Frame::NONE
@@ -155,7 +154,10 @@ pub(super) fn image_preview(ui: &mut Ui, remote: &str, state: &mut PreviewState)
     } else {
         format!("{} × {} px", state.size[0], state.size[1])
     };
-    header(ui, remote, &detail);
+    if header(ui, remote, &detail) {
+        state.closed = true;
+        return;
+    }
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(palette::STRIP).inner_margin(16))
         .show(ui, |ui| {
@@ -192,6 +194,55 @@ pub(super) fn image_preview(ui: &mut Ui, remote: &str, state: &mut PreviewState)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_close_buttons_close_only_their_own_window() {
+        let mut edit = EditorState {
+            remote: "/notes.md".into(),
+            path: "notes.md".into(),
+            text: String::new(),
+            language: "Markdown",
+            error: None,
+            closed: false,
+        };
+        let mut preview = PreviewState::default();
+        for is_editor in [true, false] {
+            let ctx = egui::Context::default();
+            let pos = egui::pos2(353., 22.);
+            let mut frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(380., 220.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    if is_editor {
+                        editor(ui, &mut edit);
+                    } else {
+                        image_preview(ui, "/image.png", &mut preview);
+                    }
+                });
+                out.textures_delta.clear();
+                let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+                assert!(!commands.contains(&egui::ViewportCommand::Close));
+            };
+            frame(vec![]);
+            frame(vec![]);
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            assert!(edit.closed);
+            assert_eq!(preview.closed, !is_editor);
+        }
+    }
 
     #[test]
     fn editor_keeps_input_after_a_local_save_error_and_recovers() {

@@ -916,10 +916,9 @@ impl Panel {
             };
             ctx.show_viewport_deferred(
                 id,
-                egui::ViewportBuilder::default()
-                    .with_title(title)
+                crate::window::viewport(title)
                     .with_inner_size([780., 560.])
-                    .with_resizable(true),
+                    .with_min_inner_size([380., 220.]),
                 move |ui, _| {
                     let mut state = state.lock().unwrap();
                     if ui.input(|i| i.viewport().close_requested()) {
@@ -950,10 +949,9 @@ impl Panel {
             let title = format!("图片预览 · {remote}");
             ctx.show_viewport_deferred(
                 id,
-                egui::ViewportBuilder::default()
-                    .with_title(title)
+                crate::window::viewport(title)
                     .with_inner_size([820., 620.])
-                    .with_resizable(true),
+                    .with_min_inner_size([380., 220.]),
                 move |ui, _| {
                     let mut state = state.lock().unwrap();
                     if ui.input(|i| i.viewport().close_requested()) {
@@ -1294,6 +1292,12 @@ mod tests {
                 5,
                 "root and two windows per tab"
             );
+            for (id, viewport) in &output.viewport_output {
+                if *id != egui::ViewportId::ROOT {
+                    assert_eq!(viewport.builder.decorations, Some(false));
+                    assert!(viewport.builder.icon.is_some());
+                }
+            }
         }
     }
     #[test]

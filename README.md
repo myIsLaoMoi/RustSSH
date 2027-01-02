@@ -4,15 +4,14 @@ RustSSH 是面向 Windows 10 / 11 x64 的 SSH 和 SFTP 桌面客户端。在同�
 
 ## 下载与运行
 
-- **正式发布**可以在 [GitHub Releases](https://github.com/myIsLaoMoi/RustSSH/releases) 下载 Windows x64 ZIP 和 `SHA256SUMS.txt`。
-- **构建记录**可以在 [GitHub Actions](https://github.com/myIsLaoMoi/RustSSH/actions/workflows/windows-release.yml) 查看。成功的 Windows release 运行记录会在 **Artifacts** 提供 `windows-release`，其中包含 Windows x64 ZIP 和校验文件。
+**[下载 RustSSH.exe（Windows x64）](https://github.com/myIsLaoMoi/RustSSH/releases/latest/download/RustSSH.exe)** · [发布记录](https://github.com/myIsLaoMoi/RustSSH/releases) · [构建记录](https://github.com/myIsLaoMoi/RustSSH/actions/workflows/windows-release.yml)
 
-解压 Windows x64 ZIP 到当前用户可写的目录，运行 `RustSSH.exe`。首次启动会在程序旁创建 `data/`。界面需要支持 OpenGL 的显卡驱动，中文显示使用系统字体。
+将 `RustSSH.exe` 保存到当前用户可写的目录，双击运行。首次启动会在程序旁创建 `data/`。界面需要支持 OpenGL 的显卡驱动，中文显示使用系统字体。
 
-如需校验下载，以 v0.12.2 为例，运行以下命令并将结果与同批次 `SHA256SUMS.txt` 中的哈希比对。
+如需校验下载，运行以下命令并将结果与对应版本发布说明中的 SHA-256 比对。
 
 ```powershell
-Get-FileHash -LiteralPath .\RustSSH-v0.12.2-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash -LiteralPath .\RustSSH.exe -Algorithm SHA256
 ```
 
 ## 首次连接
@@ -26,6 +25,7 @@ Get-FileHash -LiteralPath .\RustSSH-v0.12.2-windows-x86_64.zip -Algorithm SHA256
 
 ## 终端与工作区
 
+- **窗口操作**。拖动左上角的应用标识或顶部工具栏空白处移动窗口，双击可最大化或还原。右上角依次为最小化、最大化或还原、关闭。远程编辑器和图片预览可单独关闭。
 - **标签与分屏**。拖动标签可以排序。右键标签可以复制会话、断开或重连。通过「分屏」菜单左右或上下排列独立会话，也可以把已有标签加入分屏。远程文件、监控和键盘输入跟随当前焦点。
 - **终端设置**。支持历史搜索、复制粘贴和多行粘贴预览。可调整字体、字号和历史行数，并在「午夜蓝」「深松绿」「纸白」「暖沙」四套主题中选择。
 - **常用命令**。底部命令库支持分组、收藏和搜索。双击命令会填入当前终端，按回车执行。
@@ -65,7 +65,7 @@ Get-FileHash -LiteralPath .\RustSSH-v0.12.2-windows-x86_64.zip -Algorithm SHA256
 
 ## 本地数据与迁移
 
-升级前退出程序，把新版解压到原目录，保留同级 `data/`。迁移到另一台电脑时，将整个 `data/` 目录与需要的私钥文件一并迁移，再更新私钥路径。
+升级前退出程序，用新版 `RustSSH.exe` 替换原目录中的程序，保留同级 `data/`。迁移到另一台电脑时，将整个 `data/` 目录与需要的私钥文件一并迁移，再更新私钥路径。
 
 | 文件 | 内容 |
 | --- | --- |
@@ -94,7 +94,7 @@ cargo test --locked
 cargo test --release --locked
 ```
 
-`Windows release` 工作流会构建并打包 Windows x64 ZIP，上传构建产物和 SHA256 校验文件。推送 `v*` 版本标签时，工作流还会将文件发布到对应的 GitHub Release。
+`Windows release` 工作流会构建内嵌图标与版本信息的 Windows x64 可执行文件。推送与程序版本匹配的 `v*` 标签时，工作流会将 `RustSSH.exe` 发布到对应的 GitHub Release，并在发布说明中列出 SHA-256。
 
 ### 桌面基准
 
